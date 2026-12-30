@@ -45,6 +45,7 @@ from src.cost_optimizer import (  # noqa: E402
     OptimizerConfig,
     build_schedule_from_forecast,
     estimate_burst_headroom_pct,
+    forecast_with_champion,
     load_spot_targets,
     price_schedule,
     select_best_spot_target,
@@ -52,6 +53,10 @@ from src.cost_optimizer import (  # noqa: E402
 )
 from src.data.contract import assert_no_leakage, check_freshness, validate_contract  # noqa: E402
 from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
+from src.mlops.drift import DriftConfig, evaluate_drift  # noqa: E402
+from src.mlops.lifecycle import PromotionGateConfig, retrain_and_evaluate  # noqa: E402
+from src.mlops.registry import DEFAULT_REGISTRY_DIR, init_registry, load_champion_model  # noqa: E402
+from src.mlops.tracking import DEFAULT_MLRUNS_DIR  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,6 +67,8 @@ log = logging.getLogger("daily_pipeline")
 
 CSV_PATH = REPO_ROOT / "data" / "processed" / "cloud_metrics_hourly.csv"
 PREDICTIONS_DIR = REPO_ROOT / "data" / "predictions"
+REGISTRY_DIR = DEFAULT_REGISTRY_DIR
+MLRUNS_DIR = DEFAULT_MLRUNS_DIR
 
 FORECAST_HORIZON = 24
 DEFAULT_ORDER = (1, 1, 1)
@@ -94,7 +101,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--refit",
         action="store_true",
-        help="Force a fresh SARIMAX fit instead of reloading the saved model spec.",
+        help="Run Champion/Challenger retraining & promotion evaluation before forecasting.",
+    )
+    p.add_argument(
+        "--retrain",
+        action="store_true",
+        help="Alias for --refit: run Champion/Challenger retraining & evaluation.",
     )
     p.add_argument(
         "--drift-mae-threshold",
@@ -102,6 +114,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=8.0,
         help="Trigger automatic model refit if rolling backfilled MAE exceeds this value.",
     )
+    p.add_argument(
+        "--drift-psi-threshold",
+        type=float,
+        default=0.25,
+        help="Trigger automatic Champion/Challenger evaluation if CPU PSI >= this threshold.",
+    )
+    p.add_argument(
+        "--drift-ks-threshold",
+        type=float,
+        default=0.20,
+        help="Minimum KS D-statistic (with p<=0.01) to trigger statistical CPU drift retraining.",
+    )
+    p.add_argument("--n-folds", type=int, default=5, help="Walk-forward CV folds for retraining.")
+    p.add_argument("--sarimax-maxiter", type=int, default=200, help="Max optimizer iterations per SARIMAX fit.")
     p.add_argument(
         "--on-demand-price",
         type=float,
@@ -362,11 +388,14 @@ def forecast(res, history: pd.DataFrame, horizon: int = FORECAST_HORIZON) -> pd.
 # --------------------------------------------------------------------------- #
 def save_predictions(
     predictions: pd.DataFrame,
-    order: tuple[int, int, int],
-    seasonal_order: tuple[int, int, int, int],
+    order: tuple[int, int, int] | None = None,
+    seasonal_order: tuple[int, int, int, int] | None = None,
     predictions_dir: Path | None = None,
     run_date: str | None = None,
     data_end_timestamp: pd.Timestamp | None = None,
+    model_name: str = "sarimax",
+    model_version: str | None = None,
+    champion_version: str | None = None,
 ) -> Path:
     pred_dir = predictions_dir or PREDICTIONS_DIR
     predictions = predictions.copy()
@@ -374,8 +403,14 @@ def save_predictions(
     predictions.insert(0, "forecast_id", [str(uuid.uuid4()) for _ in range(len(predictions))])
     predictions.insert(1, "forecast_created_at", now_utc)
     predictions["data_end_timestamp"] = data_end_timestamp
-    predictions["model_name"] = "sarimax"
-    predictions["model_version"] = f"{order}x{seasonal_order}"
+    predictions["model_name"] = model_name
+    if model_version is not None:
+        predictions["model_version"] = model_version
+    elif order is not None and seasonal_order is not None:
+        predictions["model_version"] = f"{order}x{seasonal_order}"
+    else:
+        predictions["model_version"] = champion_version or "unknown"
+    predictions["champion_version"] = champion_version or "legacy"
     predictions["actual_value"] = pd.NA
     predictions["error"] = pd.NA
     predictions["absolute_error"] = pd.NA
@@ -398,6 +433,7 @@ def save_schedule(
     spot_csv_path: Path | None = None,
     provenance_path: Path | None = None,
     eligible_instance_types: list[str] | None = None,
+    champion_version: str | None = None,
 ) -> tuple[Path, pd.DataFrame, dict]:
     pred_dir = predictions_dir or PREDICTIONS_DIR
     idx = pd.DatetimeIndex(pd.to_datetime(predictions["target_timestamp"], utc=True))
@@ -469,6 +505,8 @@ def save_schedule(
     )
     priced = price_schedule(schedule, config)
     priced["data_end_timestamp"] = data_end_ts
+    if champion_version is not None:
+        priced["champion_version"] = champion_version
     summary = summarize_savings(priced)
 
     pred_dir.mkdir(parents=True, exist_ok=True)
@@ -509,24 +547,91 @@ def main(argv: list[str] | None = None) -> int:
     tracking = backfill_predictions(history, PREDICTIONS_DIR)
     log.info("Prediction tracking summary: %s", tracking)
 
-    drift_triggered = (
+    drift_cfg = DriftConfig(
+        mae_drift_threshold=args.drift_mae_threshold,
+        psi_drift_threshold=args.drift_psi_threshold,
+        ks_stat_threshold=args.drift_ks_threshold,
+    )
+    drift_report = evaluate_drift(history, PREDICTIONS_DIR, config=drift_cfg)
+    log.info(drift_report.summary_text())
+    for warn_msg in drift_report.warnings:
+        log.warning("Drift notice: %s", warn_msg)
+
+    mae_triggered = (
         tracking["rolling_mae"] is not None
         and tracking["rolling_mae"] > args.drift_mae_threshold
     )
-    if drift_triggered:
+    drift_triggered = mae_triggered or drift_report.drift_detected
+    reg_dir = REGISTRY_DIR
+    ml_dir = MLRUNS_DIR
+    init_registry(registry_dir=reg_dir, seed_model_path=MODEL_PATH)
+
+    if drift_triggered or args.refit or args.retrain:
+        if mae_triggered and drift_report.trigger_reasons:
+            trigger_reason = (
+                f"mae_drift({tracking['rolling_mae']}>{args.drift_mae_threshold}); "
+                + "; ".join(drift_report.trigger_reasons)
+            )
+        elif mae_triggered:
+            trigger_reason = f"mae_drift({tracking['rolling_mae']}>{args.drift_mae_threshold})"
+        elif drift_report.drift_detected:
+            trigger_reason = "statistical_drift(" + "; ".join(drift_report.trigger_reasons) + ")"
+        else:
+            trigger_reason = "manual_cli_retrain"
         log.warning(
-            "Rolling MAE (%.3f) exceeded threshold (%.3f); triggering automatic refit.",
-            tracking["rolling_mae"],
-            args.drift_mae_threshold,
+            "Triggering Champion/Challenger retraining (%s) — existing champion preserved unless gates pass.",
+            trigger_reason,
+        )
+        retrain_kwargs: dict = {
+            "registry_dir": reg_dir,
+            "tracking_dir": ml_dir,
+            "seed_model_path": MODEL_PATH,
+            "trigger_reason": trigger_reason,
+        }
+        if args.n_folds != 5 or args.sarimax_maxiter != 200:
+            retrain_kwargs["gate_cfg"] = PromotionGateConfig(
+                n_folds=args.n_folds,
+                sarimax_maxiter=args.sarimax_maxiter,
+            )
+        lifecycle_report = retrain_and_evaluate(history, **retrain_kwargs)
+        log.info(
+            "Lifecycle result: status=%s | champion %s -> %s",
+            lifecycle_report.status,
+            lifecycle_report.champion_before,
+            lifecycle_report.champion_after,
         )
 
-    res, spec = get_production_model(history, refit=args.refit or drift_triggered)
-    predictions = forecast(res, history, horizon=FORECAST_HORIZON)
+    champion_entry, champion_artifact = load_champion_model(registry_dir=reg_dir)
+    indexed_history = history.set_index("timestamp").sort_index()
+    indexed_history.index.freq = "h"
+    point_fc, ci_fc = forecast_with_champion(
+        indexed_history,
+        model_type=champion_entry.model_type,
+        artifact=champion_artifact,
+        horizon=FORECAST_HORIZON,
+        metrics=champion_entry.metrics,
+    )
+    predictions = pd.DataFrame(
+        {
+            "target_timestamp": point_fc.index,
+            "predicted_value": point_fc.values,
+            "lower_bound": ci_fc["cpu_lower"].values,
+            "upper_bound": ci_fc["cpu_upper"].values,
+        }
+    )
+
+    if champion_entry.model_type == "sarimax":
+        model_ver_label = f"{tuple(champion_artifact['order'])}x{tuple(champion_artifact['seasonal_order'])}"
+    else:
+        model_ver_label = f"xgboost-{champion_entry.version_id}"
+
     forecast_path = save_predictions(
         predictions,
-        spec["order"],
-        spec["seasonal_order"],
+        predictions_dir=PREDICTIONS_DIR,
         data_end_timestamp=freshness.last_timestamp,
+        model_name=champion_entry.model_type,
+        model_version=model_ver_label,
+        champion_version=champion_entry.version_id,
     )
 
     instance_types = [t.strip() for t in args.instance_types.split(",") if t.strip()]
@@ -547,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         predictions,
         opt_config,
         eligible_instance_types=instance_types or None,
+        champion_version=champion_entry.version_id,
     )
 
     log.info("=== Daily pipeline complete ===")

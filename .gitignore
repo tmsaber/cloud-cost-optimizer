@@ -12,5 +12,11 @@ data/processed/*.json
 data/predictions/*.csv
 .venv/
 venv/
+mlruns/
+mlartifacts/
+mlflow.db
+logs/
+model_registry/versions/*
+!model_registry/versions/v0001_sarimax.pkl
 *.egg-info/
 .DS_Store

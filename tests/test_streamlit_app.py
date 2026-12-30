@@ -29,6 +29,11 @@ def test_streamlit_dashboard_renders_without_errors():
     assert any("Data as of" in c.value for c in at.caption)
     # Explicit simulated/estimated pricing provenance banner must be shown in mock mode
     assert any("Simulated / Estimated Pricing Notice" in w.value for w in at.warning)
+    # MLOps Lifecycle tab observability
+    assert len(at.tabs) == 5
+    assert "MLOps Lifecycle" in [t.label for t in at.tabs]
+    assert any(m.label == "Active Champion" for m in at.metric)
+    assert any(m.label == "Drift Status" for m in at.metric)
 
 
 def test_streamlit_dashboard_shows_stale_banner(tmp_path):

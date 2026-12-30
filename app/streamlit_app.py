@@ -4,12 +4,14 @@ streamlit_app.py
 Interactive operational dashboard for the Dynamic Energy & Cloud Cost Optimizer.
 
 Tabs:
-  1. Forecast & Schedule: 24h SARIMAX CPU forecast, risk-aware On-Demand vs Spot
+  1. Forecast & Schedule: 24h CPU forecast, risk-aware On-Demand vs Spot
      provisioning schedule, p95 Cost-at-Risk, and interruption fallback cost.
   2. Spot Placement & Risk: Per-(instance_type, availability_zone) Spot price
      ranking, spike rate, and risk-adjusted discount vs On-Demand.
   3. Model Tracking: Backfilled actuals vs predicted CPU% and rolling MAE/MAPE.
-  4. Data Contract & Governance: Live contract validation and provenance status.
+  4. MLOps Lifecycle: Active champion, version registry, promotion/rejection
+     decisions, latest MLflow experiment runs, retraining status, and rollback info.
+  5. Data Contract & Governance: Live contract validation and provenance status.
 
 Run with:
     streamlit run app/streamlit_app.py
@@ -31,7 +33,10 @@ from src.cost_optimizer import (  # noqa: E402
     DEFAULT_MODEL_PATH as _DEFAULT_MODEL_PATH,
     OptimizerConfig,
     build_schedule,
+    build_schedule_from_forecast,
+    estimate_burst_headroom_pct,
     forecast_cpu,
+    forecast_with_champion,
     load_history,
     load_model_spec,
     load_spot_targets,
@@ -41,6 +46,14 @@ from src.cost_optimizer import (  # noqa: E402
 )
 from src.data.contract import CONTRACT, check_freshness, validate_contract  # noqa: E402
 from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
+from src.mlops.drift import evaluate_drift  # noqa: E402
+from src.mlops.registry import (  # noqa: E402
+    DEFAULT_REGISTRY_DIR,
+    list_versions as list_registry_versions,
+    load_champion_model,
+    load_manifest as load_registry_manifest,
+)
+from src.mlops.tracking import DEFAULT_MLRUNS_DIR, list_tracked_runs  # noqa: E402
 from src.pricing.aws_pricing import (  # noqa: E402
     resolve_on_demand_price,
     supported_instance_types,
@@ -101,13 +114,77 @@ def _run_pipeline(
         cfg_kwargs["on_demand_source"] = SourceKind(cfg_kwargs["on_demand_source"])
 
     config = OptimizerConfig(**cfg_kwargs)
-    point_forecast, conf_int = forecast_cpu(
-        history,
-        spec,
-        config.forecast_horizon_hours,
-        allow_persisted_spot=config.allow_persisted_spot_exog,
+    use_registry_champion = (
+        pathlib.Path(model_path).resolve() == _DEFAULT_MODEL_PATH.resolve()
+        and (DEFAULT_REGISTRY_DIR / "registry.json").exists()
     )
-    schedule = build_schedule(history, spec, config, spot_targets_df=spot_df)
+    if use_registry_champion:
+        champ_entry, champ_artifact = load_champion_model(DEFAULT_REGISTRY_DIR)
+        point_forecast, conf_int = forecast_with_champion(
+            history,
+            model_type=champ_entry.model_type,
+            artifact=champ_artifact,
+            horizon=config.forecast_horizon_hours,
+            metrics=champ_entry.metrics,
+            allow_persisted_spot=config.allow_persisted_spot_exog,
+        )
+        if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
+            config.burst_headroom_pct = estimate_burst_headroom_pct(history)
+        selected_itype = None
+        selected_az = None
+        spot_p95 = None
+        spot_risk_adj = None
+        if spot_df is not None and not spot_df.empty:
+            manual_od = (
+                config.on_demand_price_per_hour
+                if config.on_demand_source == SourceKind.MANUAL_OVERRIDE
+                else None
+            )
+            try:
+                best_t, _ = select_best_spot_target(
+                    spot_df,
+                    region=config.region,
+                    instance_types=[config.instance_type] if config.instance_type else None,
+                    risk_weight=config.spot_risk_weight,
+                    manual_on_demand_override=manual_od,
+                )
+                last_spot = best_t.spot_median
+                spot_p95 = best_t.spot_p95
+                spot_risk_adj = best_t.risk_adjusted_spot_price
+                selected_itype = best_t.instance_type
+                selected_az = best_t.availability_zone
+                config.on_demand_price_per_hour = best_t.on_demand_price
+                config.on_demand_source = best_t.on_demand_source
+                config.spot_source = best_t.spot_source
+            except ValueError:
+                last_spot = float(history["spot_price_avg"].iloc[-168:].median())
+        else:
+            tail = history.iloc[-min(len(history), 168) :]
+            last_spot = float(tail["spot_price_avg"].median())
+            if "spot_price_max" in tail.columns:
+                spot_p95 = float(tail["spot_price_max"].quantile(0.95))
+
+        schedule = build_schedule_from_forecast(
+            point_forecast,
+            conf_int,
+            last_spot_price=last_spot,
+            config=config,
+            spot_p95_price=spot_p95,
+            spot_risk_adjusted_price=spot_risk_adj,
+            selected_instance_type=selected_itype,
+            selected_az=selected_az,
+        )
+        schedule["champion_version"] = champ_entry.version_id
+    else:
+        point_forecast, conf_int = forecast_cpu(
+            history,
+            spec,
+            config.forecast_horizon_hours,
+            allow_persisted_spot=config.allow_persisted_spot_exog,
+        )
+        schedule = build_schedule(history, spec, config, spot_targets_df=spot_df)
+        schedule["champion_version"] = "legacy-file"
+
     priced = price_schedule(schedule, config)
     summary = summarize_savings(priced)
 
@@ -346,8 +423,14 @@ if not freshness.is_fresh:
         icon="🚨",
     )
 
-tab_schedule, tab_spot, tab_tracking, tab_governance = st.tabs(
-    ["Forecast & Schedule", "Spot Placement & Risk", "Model Tracking", "Data Contract & Governance"]
+tab_schedule, tab_spot, tab_tracking, tab_lifecycle, tab_governance = st.tabs(
+    [
+        "Forecast & Schedule",
+        "Spot Placement & Risk",
+        "Model Tracking",
+        "MLOps Lifecycle",
+        "Data Contract & Governance",
+    ]
 )
 
 
@@ -584,7 +667,145 @@ with tab_tracking:
 
 
 # --------------------------------------------------------------------------- #
-# Tab 4: Data Contract & Governance
+# Tab 4: MLOps Lifecycle & Experiment Observability
+# --------------------------------------------------------------------------- #
+with tab_lifecycle:
+    st.subheader("Active Champion & Model Registry")
+    reg_manifest_path = DEFAULT_REGISTRY_DIR / "registry.json"
+    if not reg_manifest_path.exists():
+        st.info(
+            "Model registry not initialized yet. Run `python -m src.mlops.lifecycle status` "
+            "or `python -m src.pipeline.daily_pipeline` to seed `v0001`."
+        )
+    else:
+        manifest = load_registry_manifest(DEFAULT_REGISTRY_DIR)
+        active_vid = manifest.get("active_champion_version", "unknown")
+        versions = list_registry_versions(DEFAULT_REGISTRY_DIR)
+        active_entry = next((v for v in versions if v.version_id == active_vid), None)
+        history_events = manifest.get("history", [])
+
+        retrain_events = [
+            e
+            for e in history_events
+            if e.get("action") in ("promote", "mark_rejected", "retrain_failed", "init_seed")
+        ]
+        rollback_events = [e for e in history_events if e.get("action") == "rollback"]
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "Active Champion",
+            active_vid,
+            delta=active_entry.model_type.upper() if active_entry else None,
+        )
+        m2.metric("Registered Versions", len(versions))
+        m3.metric(
+            "Last Lifecycle Event",
+            retrain_events[-1]["action"] if retrain_events else "none",
+        )
+        m4.metric(
+            "Rollbacks Recorded",
+            len(rollback_events),
+            delta=rollback_events[-1]["version_id"] if rollback_events else "None",
+        )
+
+        if active_entry:
+            st.caption(
+                f"Champion SHA-256: `{active_entry.artifact_sha256[:16]}...` | "
+                f"Registered: `{active_entry.created_at}` | "
+                f"MLflow Run: `{active_entry.mlflow_run_id or 'seeded-baseline'}`"
+            )
+
+        version_rows = [
+            {
+                "version_id": v.version_id,
+                "model_type": v.model_type,
+                "status": v.status,
+                "cv_mae": v.metrics.get("cv_mae"),
+                "cv_rmse": v.metrics.get("cv_rmse"),
+                "test_mae": v.metrics.get("test_mae"),
+                "mlflow_run_id": v.mlflow_run_id,
+                "created_at": v.created_at,
+                "notes": "; ".join(v.metadata.get("rejection_reasons", []))
+                if v.status == "rejected"
+                else v.metadata.get("trigger_reason", ""),
+            }
+            for v in versions
+        ]
+        st.dataframe(pd.DataFrame(version_rows), use_container_width=True)
+
+        if rollback_events:
+            st.warning(
+                f"Latest rollback: restored `{rollback_events[-1]['version_id']}` "
+                f"(demoted `{rollback_events[-1].get('previous_champion')}`) — "
+                f"{rollback_events[-1].get('reason', '')}"
+            )
+
+        st.subheader("Promotion, Rejection & Rollback Audit Log")
+        st.dataframe(pd.DataFrame(list(reversed(history_events))), use_container_width=True)
+
+    st.subheader("Statistical & Residual Drift Telemetry (KS / PSI)")
+    drift_report = evaluate_drift(history.reset_index(), predictions_dir=PROJECT_ROOT / "data" / "predictions")
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("Drift Status", drift_report.status.replace("_", " ").title())
+    d2.metric(
+        "CPU KS Statistic",
+        f"{drift_report.cpu_drift.ks_stat:.3f}" if drift_report.cpu_drift else "N/A",
+        delta=f"p={drift_report.cpu_drift.ks_pvalue:.4f}" if drift_report.cpu_drift else None,
+    )
+    d3.metric(
+        "CPU PSI",
+        f"{drift_report.cpu_drift.psi:.3f}" if drift_report.cpu_drift else "N/A",
+        delta=drift_report.cpu_drift.psi_level if drift_report.cpu_drift else None,
+    )
+    d4.metric(
+        "Rolling Residual Bias",
+        f"{drift_report.rolling_bias:+.2f}%" if drift_report.rolling_bias is not None else "N/A",
+        delta=f"{drift_report.evaluated_rows} hrs evaluated",
+    )
+    if drift_report.cpu_drift:
+        spot_note = (
+            f"Spot PSI={drift_report.spot_drift.psi:.3f}, KS={drift_report.spot_drift.ks_stat:.3f}"
+            if drift_report.spot_drift
+            else "Spot=N/A"
+        )
+        st.caption(
+            f"Recent {drift_report.cpu_drift.recent_count}h vs baseline {drift_report.cpu_drift.reference_count}h "
+            f"(PSI <0.10 stable, 0.10–0.25 monitor, >=0.25 drift) | {spot_note}"
+        )
+    if drift_report.trigger_reasons:
+        st.error("Retraining drift triggers active: " + "; ".join(drift_report.trigger_reasons))
+    elif drift_report.warnings:
+        st.warning("Drift notices: " + "; ".join(drift_report.warnings))
+
+    st.subheader("Latest Local MLflow Experiment Runs")
+    if not DEFAULT_MLRUNS_DIR.exists():
+        st.info("No local `mlruns/` found yet. Runs appear automatically after `lifecycle retrain` or drift retraining.")
+    else:
+        try:
+            ml_runs = list_tracked_runs(tracking_dir=DEFAULT_MLRUNS_DIR, max_results=20)
+            if not ml_runs:
+                st.info("MLflow tracking directory exists, but no runs are logged in the default experiment yet.")
+            else:
+                ml_rows = [
+                    {
+                        "run_id": r["run_id"][:12],
+                        "run_name": r["run_name"],
+                        "model_type": r["params"].get("model_type"),
+                        "role": r["tags"].get("role"),
+                        "cv_mae": r["metrics"].get("cv_mae"),
+                        "test_mae": r["metrics"].get("test_mae"),
+                        "naive_cv_mae": r["metrics"].get("naive_cv_mae"),
+                        "status": r["status"],
+                    }
+                    for r in ml_runs
+                ]
+                st.dataframe(pd.DataFrame(ml_rows), use_container_width=True)
+        except Exception as exc:
+            st.warning(f"Could not read local MLflow runs: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Tab 5: Data Contract & Governance
 # --------------------------------------------------------------------------- #
 with tab_governance:
     raw_for_contract = history.reset_index()
