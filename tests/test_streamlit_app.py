@@ -1,0 +1,49 @@
+"""
+Smoke tests for app/streamlit_app.py using Streamlit's AppTest harness.
+Run with: pytest tests/test_streamlit_app.py -v
+"""
+from pathlib import Path
+import pandas as pd
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from src.cost_optimizer import DEFAULT_MODEL_PATH
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+APP_PATH = REPO_ROOT / "app" / "streamlit_app.py"
+CSV_PATH = REPO_ROOT / "data" / "processed" / "cloud_metrics_hourly.csv"
+
+
+def test_streamlit_dashboard_renders_without_errors():
+    if not CSV_PATH.exists():
+        pytest.skip("Sample processed CSV missing.")
+    if not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Production model missing.")
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert len(at.title) == 1
+    assert "Cloud Cost Optimizer" in at.title[0].value
+    assert len(at.metric) >= 4
+    assert any("Data as of" in c.value for c in at.caption)
+
+
+def test_streamlit_dashboard_shows_stale_banner(tmp_path):
+    if not CSV_PATH.exists():
+        pytest.skip("Sample processed CSV missing.")
+    if not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Production model missing.")
+
+    stale_csv = tmp_path / "stale_metrics.csv"
+    df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
+    df["timestamp"] = df["timestamp"] - pd.Timedelta(days=10)
+    df.to_csv(stale_csv, index=False)
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at.run()
+    # Second sidebar text_input is "Hourly metrics CSV path"
+    at.sidebar.text_input[1].set_value(str(stale_csv)).run()
+    assert not at.exception
+    assert any("Data as of" in c.value for c in at.caption)
+    assert any("Stale data warning" in e.value for e in at.error)

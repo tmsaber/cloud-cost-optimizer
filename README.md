@@ -1,0 +1,146 @@
+# Dynamic Energy & Cloud Cost Optimizer
+
+SARIMAX-based forecasting engine for AWS Auto Scaling Group compute load,
+paired with a Spot-vs-On-Demand cost optimization decision engine, formal
+data contract enforcement, automated daily pipeline with actuals backfill,
+and a Streamlit operational dashboard.
+
+## Repo structure
+
+```
+cloud-cost-optimizer/
+├── app/
+│   └── streamlit_app.py             # Multi-tab operational dashboard
+├── config/
+│   └── iam_policy.json              # Least-privilege read-only IAM policy
+├── data/
+│   ├── raw/                         # Untouched AWS/mock pulls (gitignored)
+│   ├── processed/                   # cloud_metrics_hourly.csv (gitignored)
+│   └── predictions/                 # Daily forecast_*.csv & schedule_*.csv
+├── models/
+│   └── production/
+│       └── sarimax_cpu_model.pkl    # Production spec used by pipeline, notebooks & app
+├── notebooks/
+│   ├── 02_eda_stationarity.ipynb    # ADF/KPSS, seasonal decomposition, ACF/PACF
+│   ├── 03_sarimax_5fold_fixed.ipynb # 5-fold expanding walk-forward CV + test
+│   └── 05_xgboost_vs_sarimax.ipynb  # Direct multi-horizon XGBoost challenger
+├── src/
+│   ├── ingest_aws_data.py           # AWS CloudWatch + EC2 Spot ingestion (--mock supported)
+│   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule & savings engine
+│   ├── data/
+│   │   └── contract.py              # Schema validation + forecast-time leakage guard
+│   ├── features/
+│   │   └── build_features.py        # Leakage-free origin-relative lag features
+│   ├── models/
+│   │   ├── xgboost_model.py         # Direct multi-horizon XGBoost challenger
+│   │   └── champion_challenger.py   # MAE-threshold promotion gate
+│   └── pipeline/
+│       └── daily_pipeline.py        # Automated ingest -> validate -> backfill -> forecast -> schedule
+├── tests/
+│   ├── test_contract.py
+│   ├── test_ingest.py               # Pure helpers + moto-mocked AWS tests
+│   ├── test_features.py
+│   ├── test_champion_challenger.py
+│   ├── test_cost_optimizer.py
+│   ├── test_daily_pipeline.py
+│   └── test_streamlit_app.py        # Streamlit AppTest smoke suite
+├── .github/workflows/ci.yml
+├── pyproject.toml
+└── requirements.txt
+```
+
+## 1. IAM setup
+
+Create a dedicated IAM user or role for this pipeline (do not reuse
+personal/admin credentials) and attach `config/iam_policy.json`:
+
+```bash
+aws iam create-policy \
+  --policy-name CloudCostOptimizerReadOnly \
+  --policy-document file://config/iam_policy.json
+
+aws iam attach-user-policy \
+  --user-name cloud-cost-optimizer-svc \
+  --policy-arn arn:aws:iam::<ACCOUNT_ID>:policy/CloudCostOptimizerReadOnly
+```
+
+Minimum permissions (all read-only):
+
+| Action | Why |
+|---|---|
+| `cloudwatch:GetMetricData` | Batched per-instance CPUUtilization pulls |
+| `cloudwatch:GetMetricStatistics` | Fallback single-metric queries |
+| `cloudwatch:ListMetrics` | Optional discovery/debugging |
+| `autoscaling:DescribeAutoScalingGroups` | Resolve ASG -> instance IDs / types / AZs |
+| `autoscaling:DescribeAutoScalingInstances` | Cross-check instance lifecycle state |
+| `ec2:DescribeSpotPriceHistory` | Spot price time series |
+| `ec2:DescribeInstanceTypes` | Validate instance type metadata (vCPU/mem) |
+| `ec2:DescribeAvailabilityZones` | AZ validation |
+
+## 2. Credentials & setup
+
+Copy `.env.example` to `.env` and fill in `AWS_PROFILE` (recommended) or
+static keys, or rely on an EC2/ECS IAM role in production.
+
+```bash
+# Linux / macOS
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+```powershell
+# Windows PowerShell
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+## 3. Running the pipeline & dashboard
+
+```bash
+# 1. Ingest data (synthetic mock mode — no AWS account required)
+python src/ingest_aws_data.py --mock --lookback-days 30
+
+# Or pull from a real ASG:
+python src/ingest_aws_data.py --asg-name my-production-asg --lookback-days 30 --period-seconds 3600
+
+# 2. Validate the data contract explicitly
+python -m src.data.contract data/processed/cloud_metrics_hourly.csv
+
+# 3. Run the daily pipeline (validate -> backfill actuals -> forecast -> schedule)
+python -m src.pipeline.daily_pipeline --skip-ingest
+
+# 4. Launch the interactive dashboard
+streamlit run app/streamlit_app.py
+```
+
+## 4. Tests
+
+```bash
+pytest tests/ -v
+```
+
+## 5. Known limitations
+
+- **ASG fleet history:** CloudWatch has no single historical "ASG CPU" metric.
+  `ingest_aws_data.py` pulls per-instance `CPUUtilization` for currently
+  `InService` instances and aggregates across timestamps; instances that
+  terminated during the lookback window are not included.
+- **Spot price assumption:** Spot burst pricing in `cost_optimizer.py`
+  persists the latest observed `spot_price_avg` across the 24h window.
+- **On-Demand pricing & fleet baseline:** Sidebar/config rates (`$0.17/hr`
+  default for `c5.xlarge`) are user-supplied assumptions, not fetched from
+  the AWS Price List API.
+
+## Roadmap & MLOps Status
+
+- [x] Step 1 — AWS ingestion + deterministic mock stream (`src/ingest_aws_data.py`)
+- [x] Step 2 — EDA, stationarity testing, leakage-free SARIMAX (`02`, `03`)
+- [x] Step 3 — Cost optimization decision engine (`src/cost_optimizer.py`)
+- [x] Step 4 — Champion/Challenger backtesting (SARIMAX vs XGBoost, `05`)
+- [x] Step 5 — Multi-tab Streamlit operational dashboard (`app/streamlit_app.py`)
+- [ ] Level 4 (Production MLOps) — **partial**:
+  - **Done:** data contract & freshness guard (`src/data/contract.py`), prediction store (`data/predictions/forecast_*.csv` & `schedule_*.csv`), actuals backfill, simple MAE-based refit trigger (`--drift-mae-threshold`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+  - **Next priorities:**
+    1. **Git & CI:** Independent repository, GitHub remote, and verified push/PR CI runs.
+    2. **Real AWS & Multi-Instance Optimization:** Per-instance-type/AZ Spot pricing, dynamic On-Demand pricing via AWS Price List API, short-horizon Spot price forecasting, and live `--no-mock` ASG verification.
+    3. **Full MLOps:** Scheduled daily runs, MLflow tracking, model versioning and rollback, KS/PSI drift tests, automated champion/challenger promotion, and Docker packaging.

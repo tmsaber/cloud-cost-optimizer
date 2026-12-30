@@ -1,0 +1,13 @@
+[project]
+name = "cloud-cost-optimizer"
+version = "0.2.0"
+description = "SARIMAX-based AWS ASG compute load forecasting & Spot/On-Demand cost optimization engine."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+filterwarnings = [
+    "ignore::DeprecationWarning:botocore.*",
+]

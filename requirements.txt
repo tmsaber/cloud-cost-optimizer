@@ -1,0 +1,27 @@
+# --- AWS SDK & credentials ---
+boto3==1.34.144
+botocore==1.34.144
+python-dotenv==1.0.1
+
+# --- Data handling ---
+pandas==2.2.2
+numpy==1.26.4
+scipy==1.13.1
+
+# --- Time series modeling ---
+statsmodels==0.14.2
+pmdarima==2.0.4
+scikit-learn==1.5.1
+xgboost==3.2.0
+
+# --- Dashboard ---
+streamlit==1.37.0
+plotly==5.23.0
+
+# --- Config & utils ---
+PyYAML==6.0.2
+tenacity==8.5.0        # retry/backoff for AWS API throttling
+
+# --- Testing ---
+pytest==8.3.2
+moto==5.0.11            # mocks AWS services for unit tests

@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Generate deterministic mock dataset
+        run: python src/ingest_aws_data.py --mock --lookback-days 30
+      - name: Validate data contract
+        run: python -m src.data.contract data/processed/cloud_metrics_hourly.csv
+      - name: Run test suite
+        run: pytest tests/ -v

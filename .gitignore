@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+data/raw/*.csv
+data/processed/*.csv
+data/predictions/*.csv
+.venv/
+venv/
+*.egg-info/
+.DS_Store
