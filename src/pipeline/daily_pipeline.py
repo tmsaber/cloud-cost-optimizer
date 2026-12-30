@@ -57,6 +57,7 @@ from src.mlops.drift import DriftConfig, evaluate_drift  # noqa: E402
 from src.mlops.lifecycle import PromotionGateConfig, retrain_and_evaluate  # noqa: E402
 from src.mlops.registry import DEFAULT_REGISTRY_DIR, init_registry, load_champion_model  # noqa: E402
 from src.mlops.tracking import DEFAULT_MLRUNS_DIR  # noqa: E402
+from src.models.spot_forecaster import forecast_spot_prices  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -461,6 +462,7 @@ def save_schedule(
     selected_az = None
     spot_p95 = None
     spot_risk_adj = None
+    spot_fc = None
     if spot_file.exists():
         spot_targets = load_spot_targets(spot_file)
         if not spot_targets.empty:
@@ -485,14 +487,27 @@ def save_schedule(
             config.on_demand_price_per_hour = best.on_demand_price
             config.on_demand_source = best.on_demand_source
             config.spot_source = best.spot_source
+            target_hist = spot_targets[
+                (spot_targets["instance_type"] == best.instance_type)
+                & (spot_targets["availability_zone"] == best.availability_zone)
+            ]
+            spot_fc = forecast_spot_prices(target_hist, horizon=len(point_forecast))
         else:
             last_spot_price = float(history.sort_values("timestamp")["spot_price_avg"].iloc[-1])
+            spot_fc = forecast_spot_prices(history, horizon=len(point_forecast))
     else:
         sorted_hist = history.sort_values("timestamp").iloc[-min(len(history), 168) :]
         last_spot_price = float(sorted_hist["spot_price_avg"].median())
         if "spot_price_max" in sorted_hist.columns:
             spot_p95 = float(sorted_hist["spot_price_max"].quantile(0.95))
+        spot_fc = forecast_spot_prices(history, horizon=len(point_forecast))
 
+    log.info(
+        "Spot price forecast method=%s (cv_model=%s, cv_baseline=%s)",
+        spot_fc.method if spot_fc else "trailing_quantile",
+        spot_fc.cv_mae_model if spot_fc else None,
+        spot_fc.cv_mae_baseline if spot_fc else None,
+    )
     schedule = build_schedule_from_forecast(
         point_forecast,
         conf_int,
@@ -502,6 +517,9 @@ def save_schedule(
         spot_risk_adjusted_price=spot_risk_adj,
         selected_instance_type=selected_itype,
         selected_az=selected_az,
+        spot_price_forecast=spot_fc.p50 if spot_fc and spot_fc.method == "xgboost_quantile" else None,
+        spot_p95_forecast=spot_fc.p95 if spot_fc and spot_fc.method == "xgboost_quantile" else None,
+        spot_forecast_method=spot_fc.method if spot_fc else "trailing_quantile",
     )
     priced = price_schedule(schedule, config)
     priced["data_end_timestamp"] = data_end_ts
