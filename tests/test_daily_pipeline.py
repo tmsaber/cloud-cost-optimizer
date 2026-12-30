@@ -148,5 +148,6 @@ def test_daily_pipeline_allow_stale_warns_and_writes_data_end_timestamp(tmp_path
     s_df = pd.read_csv(s_files[0])
     assert "data_end_timestamp" in f_df.columns
     assert "data_end_timestamp" in s_df.columns
+    assert {"cpu_source", "spot_source", "on_demand_source", "is_simulated", "allocation_mode"}.issubset(s_df.columns)
     assert f_df["data_end_timestamp"].notna().all()
     assert s_df["data_end_timestamp"].notna().all()

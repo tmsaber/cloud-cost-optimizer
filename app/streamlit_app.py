@@ -1,17 +1,15 @@
 """
 streamlit_app.py
 
-Interactive dashboard for the Dynamic Energy & Cloud Cost Optimizer.
+Interactive operational dashboard for the Dynamic Energy & Cloud Cost Optimizer.
 
-Wraps the forecasting, cost-optimization, prediction-tracking, and
-data-contract modules into a multi-tab operational view:
-  - Tab 1 (Forecast & Schedule): 24h SARIMAX CPU forecast, On-Demand vs Spot
-    provisioning schedule, and hourly cost comparison with live fleet/safety
-    overrides.
-  - Tab 2 (Forecast Tracking): Backfilled actuals vs predicted CPU% and
-    rolling MAE/MAPE across historical `data/predictions/forecast_*.csv` runs.
-  - Tab 3 (Governance & Contract): Live data-contract validation status and
-    column forecast-time availability classification.
+Tabs:
+  1. Forecast & Schedule: 24h SARIMAX CPU forecast, risk-aware On-Demand vs Spot
+     provisioning schedule, p95 Cost-at-Risk, and interruption fallback cost.
+  2. Spot Placement & Risk: Per-(instance_type, availability_zone) Spot price
+     ranking, spike rate, and risk-adjusted discount vs On-Demand.
+  3. Model Tracking: Backfilled actuals vs predicted CPU% and rolling MAE/MAPE.
+  4. Data Contract & Governance: Live contract validation and provenance status.
 
 Run with:
     streamlit run app/streamlit_app.py
@@ -36,10 +34,18 @@ from src.cost_optimizer import (  # noqa: E402
     forecast_cpu,
     load_history,
     load_model_spec,
+    load_spot_targets,
     price_schedule,
+    select_best_spot_target,
     summarize_savings,
 )
 from src.data.contract import CONTRACT, check_freshness, validate_contract  # noqa: E402
+from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
+from src.pricing.aws_pricing import (  # noqa: E402
+    resolve_on_demand_price,
+    supported_instance_types,
+    supported_regions,
+)
 
 DEFAULT_CSV_PATH = str(PROJECT_ROOT / "data" / "processed" / "cloud_metrics_hourly.csv")
 DEFAULT_MODEL_PATH = str(_DEFAULT_MODEL_PATH)
@@ -62,28 +68,61 @@ def _load_model_spec(model_path: str, mtime: float) -> dict:
 
 
 @st.cache_data(show_spinner=False)
+def _load_spot_targets(spot_path: str, mtime: float) -> pd.DataFrame:
+    return load_spot_targets(spot_path)
+
+
+@st.cache_data(show_spinner=False)
 def _run_pipeline(
     csv_path: str,
     model_path: str,
     csv_mtime: float,
     model_mtime: float,
+    spot_path: str | None,
+    spot_mtime: float,
+    prov_path: str | None,
+    prov_mtime: float,
     config_dict: dict,
 ):
     history = _load_history(csv_path, csv_mtime)
     spec = _load_model_spec(model_path, model_mtime)
-    config = OptimizerConfig(**config_dict)
+    spot_df = _load_spot_targets(spot_path, spot_mtime) if spot_path else None
 
+    cfg_kwargs = dict(config_dict)
+    if prov_path and pathlib.Path(prov_path).exists():
+        prov = DataProvenance.load(prov_path)
+        cfg_kwargs["cpu_source"] = prov.cpu_source
+        cfg_kwargs["spot_source"] = prov.spot_source
+    else:
+        cfg_kwargs["cpu_source"] = SourceKind(cfg_kwargs["cpu_source"])
+        cfg_kwargs["spot_source"] = SourceKind(cfg_kwargs["spot_source"])
+
+    if cfg_kwargs.get("on_demand_source"):
+        cfg_kwargs["on_demand_source"] = SourceKind(cfg_kwargs["on_demand_source"])
+
+    config = OptimizerConfig(**cfg_kwargs)
     point_forecast, conf_int = forecast_cpu(
         history,
         spec,
         config.forecast_horizon_hours,
         allow_persisted_spot=config.allow_persisted_spot_exog,
     )
-    schedule = build_schedule(history, spec, config)
+    schedule = build_schedule(history, spec, config, spot_targets_df=spot_df)
     priced = price_schedule(schedule, config)
     summary = summarize_savings(priced)
 
-    return history, spec, point_forecast, conf_int, priced, summary
+    ranking_df = pd.DataFrame()
+    if spot_df is not None and not spot_df.empty:
+        try:
+            _, ranking_df = select_best_spot_target(
+                spot_df,
+                region=config.region,
+                risk_weight=config.spot_risk_weight,
+            )
+        except ValueError:
+            ranking_df = pd.DataFrame()
+
+    return history, spec, point_forecast, conf_int, priced, summary, ranking_df
 
 
 def _load_tracking_frames(predictions_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -120,29 +159,55 @@ def _load_tracking_frames(predictions_dir: pathlib.Path) -> tuple[pd.DataFrame, 
 
 
 # --------------------------------------------------------------------------- #
-# Sidebar — Fleet, pricing & safety configuration
+# Sidebar — Fleet, pricing & risk guardrails
 # --------------------------------------------------------------------------- #
-st.sidebar.header("Fleet & Pricing Assumptions")
-st.sidebar.caption(
-    "Override these defaults with your real fleet size, AWS On-Demand pricing, "
-    "and Spot risk tolerance."
+st.sidebar.header("Fleet & Pricing Configuration")
+regions = supported_regions()
+region = st.sidebar.selectbox(
+    "AWS Region",
+    options=regions,
+    index=regions.index("us-east-1"),
+    key="region",
 )
 
-instance_type = st.sidebar.text_input("Instance type", value="c5.xlarge")
-on_demand_price = st.sidebar.number_input(
-    "On-Demand price ($/hour)",
-    min_value=0.0,
-    value=0.17,
-    step=0.01,
-    format="%.3f",
-    help="Check https://aws.amazon.com/ec2/pricing/on-demand/ for your region's current rate.",
+itypes = supported_instance_types()
+instance_type = st.sidebar.selectbox(
+    "Instance type",
+    options=itypes,
+    index=itypes.index("c5.xlarge"),
+    key="instance_type",
 )
+
+catalog_quote = resolve_on_demand_price(instance_type, region=region)
+manual_od_enabled = st.sidebar.checkbox(
+    "Override On-Demand price manually",
+    value=False,
+    key="manual_od_enabled",
+)
+if manual_od_enabled:
+    on_demand_price = st.sidebar.number_input(
+        "Manual On-Demand price ($/hour)",
+        min_value=0.0,
+        value=float(catalog_quote.price_per_hour),
+        step=0.01,
+        format="%.4f",
+        key="manual_od_price",
+    )
+    od_source = SourceKind.MANUAL_OVERRIDE
+else:
+    on_demand_price = None
+    od_source = catalog_quote.source
+    st.sidebar.caption(
+        f"Catalog On-Demand rate: **${catalog_quote.price_per_hour:.4f}/hr** "
+        f"(`{catalog_quote.source.value}`)"
+    )
+
 current_fleet_size = st.sidebar.number_input(
     "Current fleet size (instances)",
     min_value=1,
     value=4,
     step=1,
-    help="How many instances are running in your ASG right now.",
+    key="current_fleet_size",
 )
 target_utilization = st.sidebar.slider(
     "Target CPU utilization ceiling (%)",
@@ -150,22 +215,39 @@ target_utilization = st.sidebar.slider(
     max_value=95,
     value=70,
     step=5,
-    help="Capacity is sized so forecasted CPU shouldn't exceed this.",
+    key="target_utilization",
 )
-baseline_mode_label = st.sidebar.radio(
-    "On-Demand floor sizing mode",
-    options=[
-        "95% CI lower bound (max Spot savings)",
-        "Point forecast (expected load guaranteed)",
-    ],
-    index=0,
-    help="Lower bound maximizes Spot share; Point forecast guarantees expected load on On-Demand.",
-)
+
+with st.sidebar.expander("Sizing & Spot Risk Guardrails", expanded=False):
+    baseline_mode_label = st.radio(
+        "On-Demand floor sizing mode",
+        options=[
+            "95% CI lower bound (max Spot savings)",
+            "Point forecast (expected load guaranteed)",
+        ],
+        index=0,
+        key="baseline_mode_label",
+    )
+    min_instances = st.number_input("ASG min instances", min_value=1, value=1, step=1, key="min_instances")
+    max_instances_val = st.number_input(
+        "ASG max instances (0 = uncapped)", min_value=0, value=12, step=1, key="max_instances"
+    )
+    max_spot_pct = st.slider(
+        "Max Spot exposure (% of total fleet)", min_value=0, max_value=100, value=65, step=5, key="max_spot_pct"
+    )
+    min_spot_discount_pct = st.slider(
+        "Min Spot discount cutoff (%)", min_value=0, max_value=40, value=5, step=5, key="min_spot_discount"
+    )
+    hysteresis_cpu_pct = st.slider(
+        "Scaling hysteresis deadband (CPU %)", min_value=0.0, max_value=10.0, value=3.0, step=0.5, key="hysteresis"
+    )
+    burst_headroom_enabled = st.checkbox("Include intra-hour cpu_max burst headroom", value=True, key="burst")
+
 baseline_mode = "lower" if baseline_mode_label.startswith("95%") else "point"
 
 st.sidebar.divider()
-csv_path = st.sidebar.text_input("Hourly metrics CSV path", value=DEFAULT_CSV_PATH)
-model_path = st.sidebar.text_input("Trained model path", value=DEFAULT_MODEL_PATH)
+csv_path = st.sidebar.text_input("Hourly metrics CSV path", value=DEFAULT_CSV_PATH, key="csv_path")
+model_path = st.sidebar.text_input("Trained model path", value=DEFAULT_MODEL_PATH, key="model_path")
 
 
 # --------------------------------------------------------------------------- #
@@ -187,22 +269,40 @@ try:
 except Exception:
     allow_legacy_spot = False
 
+csv_p = pathlib.Path(csv_path)
+spot_p = csv_p.parent / "spot_prices_hourly.csv"
+prov_p = csv_p.parent / "ingestion_metadata.json"
+
 config_dict = dict(
     instance_type=instance_type,
+    region=region,
     on_demand_price_per_hour=on_demand_price,
+    on_demand_source=od_source.value,
     current_fleet_size=int(current_fleet_size),
     target_utilization_pct=float(target_utilization),
     forecast_horizon_hours=24,
     baseline_mode=baseline_mode,
     allow_persisted_spot_exog=allow_legacy_spot,
+    min_instances=int(min_instances),
+    max_instances=int(max_instances_val) if max_instances_val > 0 else None,
+    max_spot_fraction=float(max_spot_pct) / 100.0,
+    min_spot_discount_pct=float(min_spot_discount_pct) / 100.0,
+    hysteresis_cpu_pct=float(hysteresis_cpu_pct),
+    burst_headroom_enabled=bool(burst_headroom_enabled),
+    cpu_source=SourceKind.MOCK_SIMULATED.value,
+    spot_source=SourceKind.PERSISTED_ESTIMATE.value,
 )
 
 try:
-    history, spec, point_forecast, conf_int, priced, summary = _run_pipeline(
+    history, spec, point_forecast, conf_int, priced, summary, ranking_df = _run_pipeline(
         csv_path,
         model_path,
-        pathlib.Path(csv_path).stat().st_mtime,
+        csv_p.stat().st_mtime,
         pathlib.Path(model_path).stat().st_mtime,
+        str(spot_p) if spot_p.exists() else None,
+        spot_p.stat().st_mtime if spot_p.exists() else 0.0,
+        str(prov_p) if prov_p.exists() else None,
+        prov_p.stat().st_mtime if prov_p.exists() else 0.0,
         config_dict,
     )
 except Exception as e:
@@ -211,18 +311,33 @@ except Exception as e:
 
 
 # --------------------------------------------------------------------------- #
-# Header
+# Header, Freshness & Explicit Provenance Banner
 # --------------------------------------------------------------------------- #
 freshness = check_freshness(history, max_age_hours=6.0)
 
 st.title("Dynamic Energy & Cloud Cost Optimizer")
 st.caption(
     f"Data as of {freshness.last_timestamp}  |  "
+    f"Target: {summary['selected_instance_type']} ({summary['selected_availability_zone']})  |  "
     f"Model: SARIMAX{spec['order']}x{spec['seasonal_order']}  |  "
     f"Exogenous: {', '.join(spec['exog_columns'])}  |  "
-    f"Converged: {spec.get('converged', 'unknown')}  |  "
     f"Floor mode: `{baseline_mode}`"
 )
+
+if summary["is_simulated"]:
+    st.warning(
+        "**Simulated / Estimated Pricing Notice** — Not actual AWS billing data. "
+        f"CPU source: `{summary['cpu_source']}` | "
+        f"Spot source: `{summary['spot_source']}` | "
+        f"On-Demand source: `{summary['on_demand_source']}`.",
+        icon="⚠️",
+    )
+else:
+    st.success(
+        f"Live AWS telemetry & pricing active (`{summary['cpu_source']}`, "
+        f"`{summary['spot_source']}`, `{summary['on_demand_source']}`).",
+        icon="✅",
+    )
 
 if not freshness.is_fresh:
     st.error(
@@ -231,16 +346,8 @@ if not freshness.is_fresh:
         icon="🚨",
     )
 
-if allow_legacy_spot:
-    st.warning(
-        "Loaded model spec uses `spot_price_avg` as an exogenous input (persisted "
-        "flat forward). Retrain or run `daily_pipeline.py --refit` for strict "
-        "forecast-time cleanliness.",
-        icon="⚠️",
-    )
-
-tab_schedule, tab_tracking, tab_governance = st.tabs(
-    ["Forecast & Schedule", "Model Tracking", "Data Contract & Governance"]
+tab_schedule, tab_spot, tab_tracking, tab_governance = st.tabs(
+    ["Forecast & Schedule", "Spot Placement & Risk", "Model Tracking", "Data Contract & Governance"]
 )
 
 
@@ -252,15 +359,21 @@ with tab_schedule:
     col1.metric("24h naive (all On-Demand) cost", f"${summary['naive_all_on_demand_cost']:.2f}")
     col2.metric("24h optimized cost", f"${summary['optimized_cost']:.2f}")
     col3.metric(
-        "Savings",
+        "Expected savings",
         f"${summary['total_savings']:.2f}",
         delta=f"{summary['savings_pct']:.1f}%",
     )
     col4.metric(
         "Avg instances/hr",
         f"{summary['avg_on_demand_instances'] + summary['avg_spot_instances']:.1f}",
-        delta=f"{summary['avg_spot_instances']:.1f} on Spot",
+        delta=f"{summary['spot_exposure_pct']:.0f}% Spot exposure",
     )
+
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("p95 spike Cost-at-Risk", f"${summary['p95_spike_total_cost']:.2f}")
+    r2.metric("100% Spot interruption fallback", f"${summary['interruption_fallback_total_cost']:.2f}")
+    r3.metric("Risk-adjusted savings", f"${summary['risk_adjusted_savings']:.2f}")
+    r4.metric("Economic cutoff hours", f"{summary['economic_cutoff_hours']} / {summary['horizon_hours']}")
 
     st.subheader("24-Hour CPU Forecast")
     context = history["cpu_avg"].iloc[-24 * 2 :]
@@ -306,7 +419,7 @@ with tab_schedule:
         )
     )
     fig_forecast.update_layout(
-        height=380,
+        height=360,
         margin=dict(l=10, r=10, t=30, b=10),
         yaxis_title="CPU avg (%)",
         legend=dict(orientation="h", y=1.1),
@@ -323,22 +436,31 @@ with tab_schedule:
     )
     fig_schedule.update_layout(
         barmode="stack",
-        height=340,
+        height=320,
         margin=dict(l=10, r=10, t=30, b=10),
         yaxis_title="Instance count",
         legend=dict(orientation="h", y=1.1),
     )
     st.plotly_chart(fig_schedule, use_container_width=True)
 
-    st.subheader("Hourly Cost: Optimized vs Naive All-On-Demand")
+    st.subheader("Hourly Cost: Optimized vs p95 Spike vs All-On-Demand")
     fig_cost = go.Figure()
     fig_cost.add_trace(
         go.Scatter(
             x=priced.index,
             y=priced["naive_all_on_demand_cost"],
             mode="lines+markers",
-            name="Naive (all On-Demand)",
+            name="All On-Demand / Interruption Fallback",
             line=dict(color="steelblue"),
+        )
+    )
+    fig_cost.add_trace(
+        go.Scatter(
+            x=priced.index,
+            y=priced["p95_spike_total_cost"],
+            mode="lines",
+            name="p95 Spot Spike Scenario",
+            line=dict(color="crimson", dash="dot"),
         )
     )
     fig_cost.add_trace(
@@ -346,10 +468,8 @@ with tab_schedule:
             x=priced.index,
             y=priced["optimized_total_cost"],
             mode="lines+markers",
-            name="Optimized (On-Demand + Spot)",
+            name="Optimized (Expected)",
             line=dict(color="darkorange"),
-            fill="tonexty",
-            fillcolor="rgba(34,139,34,0.15)",
         )
     )
     fig_cost.update_layout(
@@ -368,16 +488,20 @@ with tab_schedule:
             "on_demand_count",
             "spot_count",
             "total_instances",
+            "instance_type",
+            "availability_zone",
             "spot_price_assumed",
-            "on_demand_cost",
-            "spot_cost",
+            "spot_price_p95",
+            "on_demand_price_per_hour",
             "optimized_total_cost",
+            "p95_spike_total_cost",
             "naive_all_on_demand_cost",
             "savings",
+            "allocation_mode",
         ]
-        st.dataframe(priced[display_cols].round(3), use_container_width=True)
+        st.dataframe(priced[display_cols].round(4), use_container_width=True)
 
-        csv_download = priced[display_cols].to_csv().encode("utf-8")
+        csv_download = priced.to_csv().encode("utf-8")
         st.download_button(
             "Download schedule as CSV",
             data=csv_download,
@@ -387,7 +511,25 @@ with tab_schedule:
 
 
 # --------------------------------------------------------------------------- #
-# Tab 2: Forecast Accuracy & Backfill Tracking
+# Tab 2: Spot Placement & Risk
+# --------------------------------------------------------------------------- #
+with tab_spot:
+    st.subheader("Per-Instance-Type & Availability Zone Spot Ranking")
+    if ranking_df.empty:
+        st.info(
+            "No granular `data/processed/spot_prices_hourly.csv` found yet. "
+            "Run `python src/ingest_aws_data.py --mock` to generate per-(instance_type, AZ) Spot metrics."
+        )
+    else:
+        st.dataframe(ranking_df, use_container_width=True)
+        st.caption(
+            "Candidates are ranked by risk-adjusted Spot discount vs. regional On-Demand "
+            "pricing (`median + risk_weight * (p95 - median)`)."
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Tab 3: Forecast Accuracy & Backfill Tracking
 # --------------------------------------------------------------------------- #
 with tab_tracking:
     all_preds, runs_df = _load_tracking_frames(PREDICTIONS_DIR)
@@ -442,7 +584,7 @@ with tab_tracking:
 
 
 # --------------------------------------------------------------------------- #
-# Tab 3: Data Contract & Governance
+# Tab 4: Data Contract & Governance
 # --------------------------------------------------------------------------- #
 with tab_governance:
     raw_for_contract = history.reset_index()
@@ -451,6 +593,14 @@ with tab_governance:
         st.success("Data Contract Validation: PASSED (0 errors)")
     else:
         st.error(contract_result.report())
+
+    st.subheader("Active Data & Pricing Provenance")
+    prov_rows = [
+        {"component": "CPU Utilization", "source": summary["cpu_source"], "simulated": summary["is_simulated"]},
+        {"component": "Spot Pricing", "source": summary["spot_source"], "simulated": summary["is_simulated"]},
+        {"component": "On-Demand Pricing", "source": summary["on_demand_source"], "simulated": summary["is_simulated"]},
+    ]
+    st.dataframe(pd.DataFrame(prov_rows), use_container_width=True)
 
     contract_rows = [
         {
@@ -472,9 +622,7 @@ with tab_governance:
 # --------------------------------------------------------------------------- #
 st.divider()
 st.caption(
-    "**Known limitations:** (1) Spot price used to price Spot burst hours is "
-    "persisted forward from the last observed value, not forecast. "
-    "(2) On-Demand price and fleet size in the sidebar are user-supplied "
-    "assumptions, not pulled from your AWS account automatically. "
-    "(3) Mock datasets generate CPU and Spot price independently."
+    "**Transparency note:** Simulated/catalog values are explicitly labeled above. "
+    "No paid AWS account is required in mock mode; real AWS billing will vary by "
+    "workload mix, Spot market liquidity, and regional pricing changes."
 )

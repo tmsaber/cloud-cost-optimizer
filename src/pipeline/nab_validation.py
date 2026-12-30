@@ -118,7 +118,8 @@ def _fit_and_forecast_sarimax(
 
 def _seasonal_naive_24h(train_y: pd.Series, val_index: pd.DatetimeIndex) -> pd.Series:
     """Baseline: yesterday's same hour (`y[t - 24h]`)."""
-    vals = train_y.iloc[-len(val_index) :].values
+    day_pattern = train_y.iloc[-24:].values
+    vals = np.resize(day_pattern, len(val_index))
     return pd.Series(vals, index=val_index)
 
 

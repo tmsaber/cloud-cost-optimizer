@@ -29,6 +29,14 @@
         "ec2:DescribeAvailabilityZones"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "PricingCatalogReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "pricing:GetProducts"
+      ],
+      "Resource": "*"
     }
   ]
 }

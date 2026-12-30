@@ -25,8 +25,10 @@ def test_streamlit_dashboard_renders_without_errors():
     assert not at.exception
     assert len(at.title) == 1
     assert "Cloud Cost Optimizer" in at.title[0].value
-    assert len(at.metric) >= 4
+    assert len(at.metric) >= 8
     assert any("Data as of" in c.value for c in at.caption)
+    # Explicit simulated/estimated pricing provenance banner must be shown in mock mode
+    assert any("Simulated / Estimated Pricing Notice" in w.value for w in at.warning)
 
 
 def test_streamlit_dashboard_shows_stale_banner(tmp_path):
@@ -42,8 +44,7 @@ def test_streamlit_dashboard_shows_stale_banner(tmp_path):
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=90)
     at.run()
-    # Second sidebar text_input is "Hourly metrics CSV path"
-    at.sidebar.text_input[1].set_value(str(stale_csv)).run()
+    at.sidebar.text_input(key="csv_path").set_value(str(stale_csv)).run()
     assert not at.exception
     assert any("Data as of" in c.value for c in at.caption)
     assert any("Stale data warning" in e.value for e in at.error)

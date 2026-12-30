@@ -6,6 +6,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import boto3
@@ -13,8 +14,11 @@ import pandas as pd
 import pytest
 from moto import mock_aws
 
+from src.data.contract import validate_contract
+from src.data.provenance import DataProvenance, SourceKind
 from ingest_aws_data import (
     aggregate_spot_prices,
+    aggregate_spot_prices_by_target,
     build_hourly_index,
     describe_asg,
     fetch_cpu_metric_data,
@@ -194,3 +198,48 @@ def test_deterministic_mock_stream_overlapping_windows(tmp_path):
             overlap[f"{col}_2"],
             check_names=False,
         )
+
+
+def test_granular_spot_prices_and_provenance_written(tmp_path):
+    t = datetime(2026, 9, 20, 14, 0, tzinfo=timezone.utc)
+    out_csv = tmp_path / "cloud_metrics_hourly.csv"
+    df = run_ingestion(
+        asg_name="mock-asg",
+        instance_types=["c5.xlarge", "m5.xlarge"],
+        availability_zones=["us-east-1a", "us-east-1b"],
+        lookback_days=2,
+        period_seconds=3600,
+        mock=True,
+        output_path=out_csv,
+        raw_dir=tmp_path / "raw",
+        now=t,
+    )
+    assert validate_contract(df).passed
+
+    spot_target_path = tmp_path / "spot_prices_hourly.csv"
+    meta_path = tmp_path / "ingestion_metadata.json"
+    assert spot_target_path.exists()
+    assert meta_path.exists()
+
+    spot_targets = pd.read_csv(spot_target_path)
+    assert set(spot_targets["instance_type"]) == {"c5.xlarge", "m5.xlarge"}
+    assert set(spot_targets["availability_zone"]) == {"us-east-1a", "us-east-1b"}
+    assert (spot_targets["price_source"] == SourceKind.MOCK_SIMULATED.value).all()
+
+    prov = DataProvenance.load(meta_path)
+    assert prov.cpu_source == SourceKind.MOCK_SIMULATED
+    assert prov.spot_source == SourceKind.MOCK_SIMULATED
+    assert prov.is_simulated is True
+
+    # Also verify aggregate_spot_prices_by_target preserves per-target separation
+    raw_spot = pd.DataFrame(
+        {
+            "timestamp": [t, t],
+            "instance_type": ["c5.xlarge", "m5.xlarge"],
+            "availability_zone": ["us-east-1a", "us-east-1b"],
+            "spot_price": [0.06, 0.08],
+        }
+    )
+    agg = aggregate_spot_prices_by_target(raw_spot, price_source=SourceKind.AWS_LIVE)
+    assert len(agg) == 2
+    assert (agg["price_source"] == "aws_live").all()
