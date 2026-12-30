@@ -17,6 +17,7 @@ xgboost==3.2.0
 # --- Dashboard ---
 streamlit==1.37.0
 plotly==5.23.0
+pyarrow==25.0.0        # pin compatible with numpy==1.26.4 (>=26 requires numpy>=2.0)
 
 # --- Config & utils ---
 PyYAML==6.0.2
