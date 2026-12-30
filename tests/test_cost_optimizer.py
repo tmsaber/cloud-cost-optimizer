@@ -14,14 +14,18 @@ import pytest
 from src.cost_optimizer import (
     DEFAULT_MODEL_PATH,
     OptimizerConfig,
+    apply_sizing_hysteresis,
     build_future_exog,
     build_schedule,
     build_schedule_from_forecast,
+    estimate_burst_headroom_pct,
     price_schedule,
     required_instances,
     run_optimizer,
+    select_best_spot_target,
     summarize_savings,
 )
+from src.data.provenance import SourceKind
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = REPO_ROOT / "data" / "processed" / "cloud_metrics_hourly.csv"
@@ -116,3 +120,113 @@ def test_all_default_model_paths_resolve_to_single_production_file():
     nb05 = json.loads((REPO_ROOT / "notebooks" / "05_xgboost_vs_sarimax.ipynb").read_text(encoding="utf-8"))
     nb05_src = "\n".join("".join(c.get("source", [])) for c in nb05["cells"])
     assert "../models/production/sarimax_cpu_model.pkl" in nb05_src
+
+
+def test_select_best_spot_target_prefers_lower_risk_adjusted_cost():
+    idx = pd.date_range("2026-09-15", periods=48, freq="h", tz="UTC")
+    rows = []
+    for ts in idx:
+        # c5.xlarge in us-east-1a: median 0.065, calm max 0.068
+        rows.append({
+            "timestamp": ts, "instance_type": "c5.xlarge", "availability_zone": "us-east-1a",
+            "spot_price_avg": 0.065, "spot_price_max": 0.068, "price_source": "mock_simulated",
+        })
+        # c5.xlarge in us-east-1b: same median 0.065, frequent spikes to 0.16
+        rows.append({
+            "timestamp": ts, "instance_type": "c5.xlarge", "availability_zone": "us-east-1b",
+            "spot_price_avg": 0.065, "spot_price_max": 0.160, "price_source": "mock_simulated",
+        })
+        # m5.xlarge in us-east-1a: higher Spot 0.080
+        rows.append({
+            "timestamp": ts, "instance_type": "m5.xlarge", "availability_zone": "us-east-1a",
+            "spot_price_avg": 0.080, "spot_price_max": 0.085, "price_source": "mock_simulated",
+        })
+
+    best, ranking = select_best_spot_target(pd.DataFrame(rows), region="us-east-1", risk_weight=0.5)
+    assert len(ranking) == 3
+    assert best.instance_type == "c5.xlarge"
+    assert best.availability_zone == "us-east-1a"
+    assert best.on_demand_source == SourceKind.STATIC_CATALOG_ESTIMATE
+    assert best.spot_source == SourceKind.MOCK_SIMULATED
+
+
+def test_economic_cutoff_and_max_spot_fraction_fallback():
+    idx = pd.date_range("2026-09-22", periods=4, freq="h", tz="UTC")
+    point = pd.Series([50.0] * 4, index=idx)
+    conf = pd.DataFrame({"cpu_lower": [20.0] * 4, "cpu_upper": [80.0] * 4}, index=idx)
+
+    # Spot price too close to On-Demand -> triggers 100% On-Demand fallback
+    cfg_cutoff = OptimizerConfig(
+        on_demand_price_per_hour=0.17,
+        baseline_mode="lower",
+        min_spot_discount_pct=0.05,
+    )
+    sched_cutoff = build_schedule_from_forecast(
+        point, conf, last_spot_price=0.165, config=cfg_cutoff, spot_p95_price=0.18
+    )
+    assert (sched_cutoff["spot_count"] == 0).all()
+    assert (sched_cutoff["on_demand_count"] == sched_cutoff["total_instances"]).all()
+    assert (sched_cutoff["allocation_mode"] == "economic_cutoff_on_demand").all()
+
+    # Low Spot price, but max_spot_fraction=0.25 caps Spot to 1 out of 5 instances
+    cfg_cap = OptimizerConfig(
+        on_demand_price_per_hour=0.17,
+        baseline_mode="lower",
+        max_spot_fraction=0.25,
+    )
+    sched_cap = build_schedule_from_forecast(
+        point, conf, last_spot_price=0.06, config=cfg_cap, spot_p95_price=0.07
+    )
+    assert (sched_cap["total_instances"] == 5).all()
+    assert (sched_cap["spot_count"] == 1).all()
+    assert (sched_cap["on_demand_count"] == 4).all()
+
+    priced = price_schedule(sched_cap, cfg_cap)
+    summary = summarize_savings(priced)
+    assert summary["p95_spike_total_cost"] >= summary["optimized_cost"]
+    assert summary["interruption_fallback_total_cost"] == summary["naive_all_on_demand_cost"]
+    assert summary["on_demand_source"] == SourceKind.MANUAL_OVERRIDE.value
+    assert summary["is_simulated"] is True
+
+
+def test_min_max_bounds_burst_headroom_and_hysteresis():
+    idx = pd.date_range("2026-09-22", periods=5, freq="h", tz="UTC")
+    # Small oscillation around 35% that would normally flip ceil(4 * 35/70) between 2 and 3
+    cpu = pd.Series([35.0, 35.5, 34.8, 35.4, 85.0], index=idx)
+    cfg = OptimizerConfig(
+        current_fleet_size=4,
+        target_utilization_pct=70.0,
+        min_instances=2,
+        max_instances=4,
+        hysteresis_cpu_pct=5.0,
+    )
+    raw = required_instances(cpu, cfg)
+    assert list(raw) == [2, 3, 2, 3, 4]  # clamped at max_instances=4 on 85%
+
+    smoothed = apply_sizing_hysteresis(raw, cpu, cfg, initial_count=2)
+    # 35.5% on 2 instances = 71% > 70% target -> safe scale-up to 3, then holds 3 without 3->2->3 churn
+    assert list(smoothed) == [2, 3, 3, 3, 4]
+
+    hist = pd.DataFrame({"cpu_avg": [40.0, 42.0], "cpu_max": [50.0, 52.0]})
+    assert estimate_burst_headroom_pct(hist) == pytest.approx(5.0)
+
+    # Flat drop from current_fleet_size=4 (~70% implied) to 25% must scale down immediately
+    idx_drop = pd.date_range("2026-09-22", periods=4, freq="h", tz="UTC")
+    flat_low = pd.Series([25.0] * 4, index=idx_drop)
+    cfg_drop = OptimizerConfig(current_fleet_size=4, target_utilization_pct=70.0, min_instances=1, hysteresis_cpu_pct=5.0)
+    raw_drop = required_instances(flat_low, cfg_drop)
+    assert list(apply_sizing_hysteresis(raw_drop, flat_low, cfg_drop, initial_count=4)) == [2, 2, 2, 2]
+
+
+def test_select_best_spot_target_rejects_region_mismatch():
+    idx = pd.date_range("2026-09-15", periods=12, freq="h", tz="UTC")
+    spot_df = pd.DataFrame({
+        "timestamp": idx,
+        "instance_type": ["c5.xlarge"] * 12,
+        "availability_zone": ["us-east-1a"] * 12,
+        "spot_price_avg": [0.068] * 12,
+        "spot_price_max": [0.072] * 12,
+        "price_source": ["mock_simulated"] * 12,
+    })
+    with pytest.raises(ValueError, match="No Spot pricing rows match region 'eu-central-1'"):
+        select_best_spot_target(spot_df, region="eu-central-1")

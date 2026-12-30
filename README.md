@@ -29,18 +29,22 @@ cloud-cost-optimizer/
 │   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule & savings engine
 │   ├── data/
 │   │   ├── contract.py              # Schema validation + forecast-time leakage guard
+│   │   ├── provenance.py            # Explicit live vs mock/catalog/override source tags
 │   │   └── nab_loader.py            # Curated AWS NAB trace loader & 1h contract adapter
 │   ├── features/
 │   │   └── build_features.py        # Leakage-free origin-relative lag features
 │   ├── models/
 │   │   ├── xgboost_model.py         # Direct multi-horizon XGBoost challenger
 │   │   └── champion_challenger.py   # MAE-threshold promotion gate
+│   ├── pricing/
+│   │   └── aws_pricing.py           # Regional On-Demand catalog + AWS Price List API resolver
 │   └── pipeline/
 │       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> forecast -> schedule
 │       └── nab_validation.py        # Walk-forward & anomaly validation on real NAB AWS traces
 ├── tests/
 │   ├── test_contract.py
 │   ├── test_ingest.py               # Pure helpers + moto-mocked AWS tests
+│   ├── test_pricing.py              # Catalog, override & mocked AWS Price List API tests
 │   ├── test_features.py
 │   ├── test_champion_challenger.py
 │   ├── test_cost_optimizer.py
@@ -144,22 +148,26 @@ pytest tests/ -v
   `ingest_aws_data.py` pulls per-instance `CPUUtilization` for currently
   `InService` instances and aggregates across timestamps; instances that
   terminated during the lookback window are not included.
-- **Spot price assumption:** Spot burst pricing in `cost_optimizer.py`
-  persists the latest observed `spot_price_avg` across the 24h window.
-- **On-Demand pricing & fleet baseline:** Sidebar/config rates (`$0.17/hr`
-  default for `c5.xlarge`) are user-supplied assumptions, not fetched from
-  the AWS Price List API.
+- **Simulated / estimated pricing when offline:** In mock mode (or without live
+  AWS credentials), Spot prices use deterministic simulated series
+  (`mock_simulated`), On-Demand rates use `STATIC_ON_DEMAND_CATALOG`
+  (`static_catalog_estimate`) unless overridden (`manual_override`), and all
+  schedules and UI banners explicitly mark `is_simulated=True`.
+- **Short-horizon Spot estimation:** Future Spot allocation uses trailing
+  median + `p95` spike risk from recent lookback (`spot_prices_hourly.csv`)
+  with an economic cutoff (`min_spot_discount_pct`) and `max_spot_fraction`
+  cap, rather than a separate Spot price time-series forecast model.
 
 ## Roadmap & MLOps Status
 
 - [x] Step 1 — AWS ingestion + deterministic mock stream (`src/ingest_aws_data.py`)
 - [x] Step 2 — EDA, stationarity testing, leakage-free SARIMAX (`02`, `03`)
-- [x] Step 3 — Cost optimization decision engine (`src/cost_optimizer.py`)
-- [x] Step 4 — Champion/Challenger backtesting (SARIMAX vs XGBoost, `05`)
-- [x] Step 5 — Multi-tab Streamlit operational dashboard (`app/streamlit_app.py`)
+- [x] Step 3 — Risk-aware cost optimization & Spot placement engine (`src/cost_optimizer.py`, `src/pricing/aws_pricing.py`)
+- [x] Step 4 — Champion/Challenger backtesting (`05`) + real-trace NAB validation (`nab_validation.py`)
+- [x] Step 5 — Multi-tab Streamlit operational dashboard with provenance & risk views (`app/streamlit_app.py`)
 - [ ] Level 4 (Production MLOps) — **partial**:
-  - **Done:** data contract & freshness guard (`src/data/contract.py`), prediction store (`data/predictions/forecast_*.csv` & `schedule_*.csv`), actuals backfill, simple MAE-based refit trigger (`--drift-mae-threshold`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+  - **Done:** data contract & freshness guard (`src/data/contract.py`), explicit provenance tags (`src/data/provenance.py`), prediction store (`data/predictions/`), actuals backfill, simple MAE-based refit trigger (`--drift-mae-threshold`), independent Git repo, and verified push/PR GitHub Actions CI (`.github/workflows/ci.yml`).
   - **Next priorities:**
-    1. **Git & CI:** Independent repository, GitHub remote, and verified push/PR CI runs.
-    2. **Real AWS & Multi-Instance Optimization:** Per-instance-type/AZ Spot pricing, dynamic On-Demand pricing via AWS Price List API, short-horizon Spot price forecasting, and live `--no-mock` ASG verification.
+    1. **Live AWS ASG Verification:** Run `daily_pipeline.py --no-mock` with live AWS Price List API (`use_live_aws_pricing=True`) against a real sandbox ASG.
+    2. **Spot Price Forecasting:** Add a dedicated short-horizon Spot price forecast model instead of trailing median/p95 risk estimates.
     3. **Full MLOps:** Scheduled daily runs, MLflow tracking, model versioning and rollback, KS/PSI drift tests, automated champion/challenger promotion, and Docker packaging.

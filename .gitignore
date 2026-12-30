@@ -8,6 +8,7 @@ __pycache__/
 data/raw/*.csv
 data/raw/nab/*.csv
 data/processed/*.csv
+data/processed/*.json
 data/predictions/*.csv
 .venv/
 venv/

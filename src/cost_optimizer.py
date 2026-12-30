@@ -1,62 +1,31 @@
 """
 cost_optimizer.py
 
-Step 4: Cost Optimization Decision Engine.
+Risk-aware Cost Optimization Decision Engine.
 
 Turns a 24h SARIMAX CPU forecast into a concrete On-Demand vs Spot
-provisioning schedule, and computes the dollar savings versus an
-all-On-Demand baseline.
-
-This module is deliberately import-only (no top-level execution, no
-plotting) so it can be reused identically from:
-  - notebooks/04_cost_optimization.ipynb (Step 4 walkthrough)
-  - app/streamlit_app.py (Step 5 dashboard)
-without duplicating the decision logic in two places.
-
---------------------------------------------------------------------------
-IMPORTANT DESIGN NOTE — future spot price is NOT known at forecast time
---------------------------------------------------------------------------
-The SARIMAX model saved by Step 3 was trained with two exogenous inputs:
-`spot_price_avg` and `is_weekend`. `is_weekend` for the next 24 hours is
-fully knowable in advance (it's calendar arithmetic). `spot_price_avg` for
-the next 24 hours is NOT knowable in advance — that's part of what a real
-system would be reasoning about, not a given input to it.
-
-Rather than pretend this is solved, `build_future_exog()` uses a
-**persistence assumption**: it carries the most recently observed spot
-price forward flat across the forecast horizon. This is a defensible
-simplification here specifically because Step 3's model summary showed
-`spot_price_avg`'s effect on CPU was weak and only marginally significant
-— so the CPU forecast is not very sensitive to getting this input slightly
-wrong. If you swap in real AWS data and spot price turns out to matter
-more for CPU forecasting, replace this persistence assumption with a
-proper short-horizon spot price forecast (e.g. its own small ARIMA, or a
-simple trend/seasonal-naive model) instead.
-
-The *actual* spot price used for the dollar cost calculation later in this
-module (`price_schedule()`) uses this same persisted-forward series — so
-the cost numbers inherit the same "assume price holds flat" caveat. This
-is flagged again at that function's docstring.
-
---------------------------------------------------------------------------
-NOTE ON THE MOCK SPOT PRICE GENERATOR (src/ingest_aws_data.py)
---------------------------------------------------------------------------
-An earlier version of the mock spot price generator had no mean reversion
-in its random walk, which let prices drift unboundedly over a 30-day
-series (observed climbing to ~$9.50/hr, vs a realistic ~$0.07/hr for
-c5.xlarge) — occasional spike events multiplied the price permanently
-instead of temporarily. This was fixed to mean-revert toward each instance
-type's base price. If your `spot_price_assumed` column in the schedule
-below looks unrealistic (e.g. anywhere near On-Demand price or higher for
-a normally-much-cheaper Spot instance), re-generate your CSV with the
-current version of `ingest_aws_data.py` before trusting the cost numbers.
+provisioning schedule with:
+  - Per-`(instance_type, availability_zone)` Spot selection when granular
+    `spot_prices_hourly.csv` is available (falling back cleanly to the
+    scalar `spot_price_avg` column for backwards compatibility).
+  - Dynamic On-Demand rate resolution via `src/pricing/aws_pricing.py`
+    (live AWS Price List API, static catalog estimate, or manual override).
+  - Capacity guardrails: ASG `min_instances`/`max_instances` bounds,
+    intra-hour `cpu_max` burst headroom, and hysteresis deadband to reduce
+    hourly scaling churn.
+  - Spot risk controls: economic cutoff when risk-adjusted Spot does not
+    beat On-Demand by `min_spot_discount_pct`, maximum Spot exposure cap
+    (`max_spot_fraction`), `p95` spike Cost-at-Risk, and 1:1 On-Demand
+    interruption fallback reporting.
+  - Explicit provenance tags (`cpu_source`, `spot_source`, `on_demand_source`,
+    `is_simulated`) on schedules and summaries.
 """
 
 from __future__ import annotations
 
 import logging
 import pickle
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -65,42 +34,61 @@ import pandas as pd
 import statsmodels.api as sm
 
 from src.data.contract import assert_no_leakage
+from src.data.provenance import DataProvenance, SourceKind
+from src.pricing.aws_pricing import OnDemandQuote, resolve_on_demand_price
 
 log = logging.getLogger(__name__)
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "production" / "sarimax_cpu_model.pkl"
 
 
-# --------------------------------------------------------------------------- #
-# Config — placeholder values, documented so they're obviously meant to be
-# swapped for your real fleet / pricing before treating cost numbers as real.
-# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class SpotTargetQuote:
+    instance_type: str
+    availability_zone: str
+    spot_median: float
+    spot_p95: float
+    spot_max: float
+    spike_rate: float
+    risk_adjusted_spot_price: float
+    on_demand_price: float
+    expected_discount_pct: float
+    spot_source: SourceKind
+    on_demand_source: SourceKind
+
+
 @dataclass
 class OptimizerConfig:
     instance_type: str = "c5.xlarge"
-    # On-Demand price is NOT in cloud_metrics_hourly.csv (only Spot price is
-    # tracked hourly) — On-Demand pricing is essentially static, so it's a
-    # config constant here rather than a time series. VERIFY the current
-    # rate for your account/region at https://aws.amazon.com/ec2/pricing/on-demand/
-    # before treating any cost number from this module as real.
-    on_demand_price_per_hour: float = 0.17
-    # Number of instances currently running in the ASG right now (used as
-    # the reference point for scaling required capacity up/down with the
-    # forecast — mirrors how AWS target-tracking scaling policies reason:
-    # desired = current * (current_metric / target_metric)).
+    region: str = "us-east-1"
+    availability_zone: str | None = None
+    # When None, resolved dynamically via resolve_on_demand_price(instance_type, region).
+    # When explicitly supplied, tagged as SourceKind.MANUAL_OVERRIDE unless
+    # `on_demand_source` is explicitly provided.
+    on_demand_price_per_hour: float | None = None
+    on_demand_source: SourceKind | None = None
     current_fleet_size: int = 4
-    # Utilization ceiling we don't want to forecast-exceed, expressed as a
-    # CPU percentage (0-100). Lower = more conservative / more headroom.
     target_utilization_pct: float = 70.0
     forecast_horizon_hours: int = 24
-    # How to size the guaranteed On-Demand baseline:
-    # - "lower": 95% CI lower bound (aggressive Spot savings; risks dropping below
-    #   expected capacity if Spot is reclaimed).
-    # - "point": point forecast (covers expected load on On-Demand; Spot covers
-    #   only the upper-bound tail uncertainty).
     baseline_mode: Literal["lower", "point"] = "lower"
-    # Allow legacy model specs that still include `spot_price_avg` as an
-    # exogenous input (persisted flat from the last observed hour).
     allow_persisted_spot_exog: bool = False
+
+    # Capacity sizing guardrails
+    min_instances: int = 1
+    max_instances: int | None = None
+    burst_headroom_enabled: bool = True
+    burst_headroom_pct: float = 0.0
+    hysteresis_cpu_pct: float = 0.0
+
+    # Spot risk & allocation controls
+    max_spot_fraction: float = 0.65
+    min_spot_discount_pct: float = 0.05
+    spot_risk_weight: float = 0.5
+    use_live_aws_pricing: bool = False
+
+    # Explicit provenance tags (populated automatically by run_optimizer / callers)
+    cpu_source: SourceKind = SourceKind.MOCK_SIMULATED
+    spot_source: SourceKind = SourceKind.PERSISTED_ESTIMATE
+    _resolved_quote: OnDemandQuote | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.baseline_mode not in ("lower", "point"):
@@ -111,23 +99,58 @@ class OptimizerConfig:
             raise ValueError("target_utilization_pct must be in (0, 100]")
         if self.forecast_horizon_hours < 1:
             raise ValueError("forecast_horizon_hours must be >= 1")
+        if self.min_instances < 1:
+            raise ValueError("min_instances must be >= 1")
+        if self.max_instances is not None and self.max_instances < self.min_instances:
+            raise ValueError("max_instances must be >= min_instances")
+        if not (0.0 <= self.max_spot_fraction <= 1.0):
+            raise ValueError("max_spot_fraction must be in [0, 1]")
+        if not (0.0 <= self.min_spot_discount_pct < 1.0):
+            raise ValueError("min_spot_discount_pct must be in [0, 1)")
+        if self.spot_risk_weight < 0.0:
+            raise ValueError("spot_risk_weight must be >= 0")
+        if self.hysteresis_cpu_pct < 0.0:
+            raise ValueError("hysteresis_cpu_pct must be >= 0")
+        if self.burst_headroom_pct < 0.0:
+            raise ValueError("burst_headroom_pct must be >= 0")
+
+        if self.on_demand_price_per_hour is None:
+            quote = resolve_on_demand_price(
+                self.instance_type,
+                region=self.region,
+                use_live_aws=self.use_live_aws_pricing,
+                fallback_price=0.17,
+            )
+            self.on_demand_price_per_hour = quote.price_per_hour
+            if self.on_demand_source is None:
+                self.on_demand_source = quote.source
+            self._resolved_quote = quote
+        else:
+            if self.on_demand_price_per_hour < 0:
+                raise ValueError("on_demand_price_per_hour must be >= 0")
+            if self.on_demand_source is None:
+                self.on_demand_source = SourceKind.MANUAL_OVERRIDE
 
 
 # --------------------------------------------------------------------------- #
 # Load
 # --------------------------------------------------------------------------- #
-def load_model_spec(model_path: str) -> dict:
-    """Loads the lightweight {order, seasonal_order, params, exog_columns}
-    spec saved by Step 3 (NOT a full pickled SARIMAXResults — see that
-    notebook's model-save section for why)."""
+def load_model_spec(model_path: str | Path) -> dict:
+    """Loads the lightweight {order, seasonal_order, params, exog_columns} spec."""
     with open(model_path, "rb") as f:
         return pickle.load(f)
 
 
-def load_history(csv_path: str) -> pd.DataFrame:
+def load_history(csv_path: str | Path) -> pd.DataFrame:
     df = pd.read_csv(csv_path, parse_dates=["timestamp"]).set_index("timestamp").sort_index()
     df.index.freq = "h"
     return df
+
+
+def load_spot_targets(spot_csv_path: str | Path) -> pd.DataFrame:
+    df = pd.read_csv(spot_csv_path, parse_dates=["timestamp"])
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    return df.sort_values(["timestamp", "instance_type", "availability_zone"]).reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -141,10 +164,7 @@ def build_future_exog(
 ) -> pd.DataFrame:
     """
     Builds the exog matrix for the next `horizon` hours after the end of
-    `history`. Calendar columns (`hour_of_day`, `day_of_week`, `is_weekend`)
-    are computed deterministically from timestamps and checked via
-    `assert_no_leakage()`. `spot_price_avg` is only produced via persistence
-    when `allow_persisted_spot=True`.
+    `history`. Calendar columns are checked via `assert_no_leakage()`.
     """
     cols = list(exog_columns) if exog_columns is not None else ["spot_price_avg", "is_weekend"]
     non_spot_cols = [c for c in cols if c != "spot_price_avg"]
@@ -187,10 +207,6 @@ def forecast_cpu(
     """
     Reconstructs the SARIMAX model from the saved spec + full history, then
     forecasts `horizon` hours ahead. Returns (point_forecast, conf_int_df).
-
-    Reconstruction (not re-optimization): `.smooth(params)` re-attaches the
-    already-fitted parameters instantly instead of re-running the optimizer
-    — this is the counterpart to the lightweight save in Step 3.
     """
     exog_cols = list(spec["exog_columns"])
     y = history["cpu_avg"]
@@ -204,75 +220,317 @@ def forecast_cpu(
     )
 
     mod = sm.tsa.statespace.SARIMAX(
-        y, exog=exog,
-        order=spec["order"], seasonal_order=spec["seasonal_order"],
-        enforce_stationarity=False, enforce_invertibility=False,
+        y,
+        exog=exog,
+        order=spec["order"],
+        seasonal_order=spec["seasonal_order"],
+        enforce_stationarity=False,
+        enforce_invertibility=False,
     )
     res = mod.smooth(spec["params"])
 
     forecast_obj = res.get_forecast(steps=horizon, exog=future_exog)
-
-    point_forecast = forecast_obj.predicted_mean
-    conf_int = forecast_obj.conf_int(alpha=0.05)
+    point_forecast = forecast_obj.predicted_mean.clip(lower=0, upper=100)
+    conf_int = forecast_obj.conf_int(alpha=0.05).clip(lower=0, upper=100)
     conf_int.columns = ["cpu_lower", "cpu_upper"]
-
-    # CPU utilization can't physically go below 0 or (practically) above
-    # ~100 per instance-average; clip the forecast band to a sane range so
-    # a wide/negative lower bound doesn't produce a nonsensical negative
-    # instance-count downstream.
-    point_forecast = point_forecast.clip(lower=0, upper=100)
-    conf_int["cpu_lower"] = conf_int["cpu_lower"].clip(lower=0, upper=100)
-    conf_int["cpu_upper"] = conf_int["cpu_upper"].clip(lower=0, upper=100)
-
     return point_forecast, conf_int
 
 
 # --------------------------------------------------------------------------- #
-# Capacity sizing
+# Per-(instance_type, AZ) Spot ranking & risk profiling
+# --------------------------------------------------------------------------- #
+def select_best_spot_target(
+    spot_targets_df: pd.DataFrame,
+    region: str = "us-east-1",
+    instance_types: list[str] | None = None,
+    availability_zones: list[str] | None = None,
+    risk_weight: float = 0.5,
+    lookback_hours: int = 168,
+    use_live_aws_pricing: bool = False,
+    manual_on_demand_override: float | None = None,
+) -> tuple[SpotTargetQuote, pd.DataFrame]:
+    """
+    Ranks all `(instance_type, availability_zone)` Spot candidates by
+    risk-adjusted Spot price (`median + risk_weight * (p95 - median)`) and
+    returns `(best_quote, ranking_dataframe)`.
+    """
+    if spot_targets_df.empty:
+        raise ValueError("spot_targets_df is empty; cannot select Spot target.")
+
+    df = spot_targets_df.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    cutoff = df["timestamp"].max() - pd.Timedelta(hours=lookback_hours)
+    df = df[df["timestamp"] >= cutoff]
+
+    if instance_types:
+        df = df[df["instance_type"].isin(instance_types)]
+    if availability_zones:
+        df = df[df["availability_zone"].isin(availability_zones)]
+    else:
+        # Ensure AZs match the requested AWS region (e.g. "us-east-1a" -> "us-east-1")
+        region_matched = df[df["availability_zone"].astype(str).str.startswith(region)]
+        if region_matched.empty:
+            found_azs = sorted(df["availability_zone"].astype(str).unique().tolist())
+            raise ValueError(
+                f"No Spot pricing rows match region {region!r} (available AZs: {found_azs})."
+            )
+        df = region_matched
+    if df.empty:
+        raise ValueError("No Spot pricing rows match the requested instance_types/availability_zones.")
+
+    rows = []
+    for (itype, az), grp in df.groupby(["instance_type", "availability_zone"]):
+        median_price = float(grp["spot_price_avg"].median())
+        p95_price = float(grp["spot_price_max"].quantile(0.95))
+        max_price = float(grp["spot_price_max"].max())
+        spike_rate = float((grp["spot_price_max"] > 1.25 * max(median_price, 1e-6)).mean())
+        risk_adj = median_price + risk_weight * max(0.0, p95_price - median_price)
+
+        try:
+            od_quote = resolve_on_demand_price(
+                itype,
+                region=region,
+                manual_override=manual_on_demand_override,
+                use_live_aws=use_live_aws_pricing,
+            )
+        except KeyError:
+            log.warning("Skipping unlisted instance type %r in Spot ranking (no On-Demand rate).", itype)
+            continue
+        discount_pct = (
+            ((od_quote.price_per_hour - risk_adj) / od_quote.price_per_hour) * 100.0
+            if od_quote.price_per_hour > 0
+            else 0.0
+        )
+
+        raw_source = str(grp["price_source"].iloc[-1]) if "price_source" in grp.columns else SourceKind.MOCK_SIMULATED.value
+        try:
+            spot_src = SourceKind(raw_source)
+        except ValueError:
+            spot_src = SourceKind.MOCK_SIMULATED
+
+        rows.append(
+            {
+                "instance_type": itype,
+                "availability_zone": az,
+                "spot_median": round(median_price, 5),
+                "spot_p95": round(p95_price, 5),
+                "spot_max": round(max_price, 5),
+                "spike_rate_pct": round(spike_rate * 100.0, 2),
+                "risk_adjusted_spot_price": round(risk_adj, 5),
+                "on_demand_price": round(od_quote.price_per_hour, 4),
+                "expected_discount_pct": round(discount_pct, 2),
+                "spot_source": spot_src.value,
+                "on_demand_source": od_quote.source.value,
+            }
+        )
+
+    if not rows:
+        raise ValueError(f"No Spot candidates had valid On-Demand pricing for region {region!r}.")
+
+    ranking = (
+        pd.DataFrame(rows)
+        .sort_values(["expected_discount_pct", "risk_adjusted_spot_price"], ascending=[False, True])
+        .reset_index(drop=True)
+    )
+    top = ranking.iloc[0]
+    best = SpotTargetQuote(
+        instance_type=str(top["instance_type"]),
+        availability_zone=str(top["availability_zone"]),
+        spot_median=float(top["spot_median"]),
+        spot_p95=float(top["spot_p95"]),
+        spot_max=float(top["spot_max"]),
+        spike_rate=float(top["spike_rate_pct"]) / 100.0,
+        risk_adjusted_spot_price=float(top["risk_adjusted_spot_price"]),
+        on_demand_price=float(top["on_demand_price"]),
+        expected_discount_pct=float(top["expected_discount_pct"]),
+        spot_source=SourceKind(str(top["spot_source"])),
+        on_demand_source=SourceKind(str(top["on_demand_source"])),
+    )
+    return best, ranking
+
+
+def estimate_burst_headroom_pct(history: pd.DataFrame, lookback_hours: int = 168) -> float:
+    """
+    Estimates intra-hour burst headroom from `cpu_max - cpu_avg` (90th
+    percentile * 0.5, capped at 15 percentage points) so sizing respects
+    intra-hour spikes rather than hourly averages alone.
+    """
+    if "cpu_max" not in history.columns or "cpu_avg" not in history.columns or history.empty:
+        return 0.0
+    tail = history.iloc[-lookback_hours:]
+    spread = (tail["cpu_max"] - tail["cpu_avg"]).clip(lower=0.0)
+    if spread.empty:
+        return 0.0
+    return float(min(15.0, round(0.5 * float(spread.quantile(0.90)), 2)))
+
+
+# --------------------------------------------------------------------------- #
+# Capacity sizing with min/max bounds & hysteresis
 # --------------------------------------------------------------------------- #
 def required_instances(forecast_cpu_pct: pd.Series, config: OptimizerConfig) -> pd.Series:
     """
-    Converts a forecasted average-CPU-% series into a required-instance-count
-    series, using the same proportional-scaling logic AWS target-tracking
-    scaling policies use:
-
-        desired = current_fleet_size * (forecast_cpu / target_utilization)
-
-    Rounded UP (ceil) since partial instances aren't provisionable, and
-    floored at 1 (never scale to zero — assumes some baseline capacity is
-    always required; adjust if your workload can genuinely idle to 0).
+    Converts a forecasted CPU-% series into required instance counts:
+        desired = current_fleet_size * ((forecast_cpu + burst_headroom) / target_utilization)
+    Bounded by `[config.min_instances, config.max_instances]`.
     """
-    raw = config.current_fleet_size * (forecast_cpu_pct / config.target_utilization_pct)
-    return raw.apply(lambda v: max(1, int(np.ceil(v))))
+    effective_cpu = (forecast_cpu_pct + config.burst_headroom_pct).clip(lower=0.0, upper=100.0)
+    raw = config.current_fleet_size * (effective_cpu / config.target_utilization_pct)
+
+    def _clamp(val: float) -> int:
+        count = max(config.min_instances, int(np.ceil(val)))
+        if config.max_instances is not None:
+            count = min(config.max_instances, count)
+        return count
+
+    return raw.apply(_clamp)
+
+
+def apply_sizing_hysteresis(
+    desired_counts: pd.Series,
+    driver_cpu_pct: pd.Series,
+    config: OptimizerConfig,
+    initial_count: int | None = None,
+) -> pd.Series:
+    """
+    Smooths small hour-to-hour scaling oscillations: keeps the previous hour's
+    count unless either (a) `driver_cpu_pct` moved by >= `hysteresis_cpu_pct`
+    from the last scaling trigger, or (b) keeping the previous count would
+    exceed `target_utilization_pct` (scale-up safety override).
+    """
+    if config.hysteresis_cpu_pct <= 0.0 or desired_counts.empty:
+        return desired_counts
+
+    out = []
+    if initial_count is not None:
+        prev_count = initial_count
+        # Implied CPU utilization corresponding to `initial_count` so a large
+        # drop from current fleet size at hour 0 is not suppressed by hysteresis.
+        anchor_cpu = max(
+            0.0,
+            (config.target_utilization_pct * prev_count / config.current_fleet_size)
+            - config.burst_headroom_pct,
+        )
+    else:
+        prev_count = int(desired_counts.iloc[0])
+        anchor_cpu = float(driver_cpu_pct.iloc[0])
+
+    for ts, target_cnt in desired_counts.items():
+        cpu_val = float(driver_cpu_pct.loc[ts])
+        effective_cpu = min(100.0, cpu_val + config.burst_headroom_pct)
+        projected_util_at_prev = (
+            (config.current_fleet_size * effective_cpu) / max(1, prev_count)
+        )
+        unsafe_to_hold = (
+            target_cnt > prev_count and projected_util_at_prev > config.target_utilization_pct
+        )
+        moved_enough = abs(cpu_val - anchor_cpu) >= config.hysteresis_cpu_pct
+
+        if unsafe_to_hold or moved_enough:
+            chosen = int(target_cnt)
+            if chosen != prev_count:
+                anchor_cpu = cpu_val
+            prev_count = chosen
+        else:
+            chosen = prev_count
+        out.append(chosen)
+
+    return pd.Series(out, index=desired_counts.index, dtype=int)
 
 
 # --------------------------------------------------------------------------- #
-# Decision engine: On-Demand baseline vs Spot burst
+# Decision engine: On-Demand baseline vs Spot burst with risk controls
 # --------------------------------------------------------------------------- #
 def build_schedule_from_forecast(
     point_forecast: pd.Series,
     conf_int: pd.DataFrame,
     last_spot_price: float,
     config: OptimizerConfig,
+    spot_p95_price: float | None = None,
+    spot_risk_adjusted_price: float | None = None,
+    selected_instance_type: str | None = None,
+    selected_az: str | None = None,
 ) -> pd.DataFrame:
     """
-    Converts an already-computed CPU forecast + 95% confidence interval into
-    a 24h On-Demand vs Spot provisioning schedule.
+    Produces a 24h provisioning schedule enforcing:
+      - `min_instances` / `max_instances` bounds
+      - optional `hysteresis_cpu_pct` deadband
+      - `max_spot_fraction` Spot exposure cap (protecting core On-Demand floor)
+      - economic cutoff when risk-adjusted Spot does not beat On-Demand by
+        `min_spot_discount_pct`
     """
-    baseline_series = point_forecast if config.baseline_mode == "point" else conf_int["cpu_lower"]
-    on_demand_needed = required_instances(baseline_series, config)
-    total_needed_worst_case = required_instances(conf_int["cpu_upper"], config)
-    spot_needed = (total_needed_worst_case - on_demand_needed).clip(lower=0)
+    baseline_cpu = point_forecast if config.baseline_mode == "point" else conf_int["cpu_lower"]
+    on_demand_raw = required_instances(baseline_cpu, config)
+    total_raw = required_instances(conf_int["cpu_upper"], config)
+
+    on_demand_bounded = apply_sizing_hysteresis(
+        on_demand_raw, baseline_cpu, config, initial_count=config.current_fleet_size
+    )
+    total_needed = apply_sizing_hysteresis(
+        total_raw, conf_int["cpu_upper"], config, initial_count=config.current_fleet_size
+    )
+    total_needed = pd.Series(
+        np.maximum(total_needed.values, on_demand_bounded.values),
+        index=point_forecast.index,
+        dtype=int,
+    )
+
+    p95 = float(spot_p95_price) if spot_p95_price is not None else float(last_spot_price)
+    risk_adj = (
+        float(spot_risk_adjusted_price)
+        if spot_risk_adjusted_price is not None
+        else float(last_spot_price) + config.spot_risk_weight * max(0.0, p95 - float(last_spot_price))
+    )
+
+    od_rate = float(config.on_demand_price_per_hour or 0.0)
+    max_eligible_spot_price = od_rate * (1.0 - config.min_spot_discount_pct)
+    economic_cutoff = risk_adj >= max_eligible_spot_price
+
+    if economic_cutoff:
+        on_demand_final = total_needed.copy()
+        spot_final = pd.Series(0, index=point_forecast.index, dtype=int)
+        alloc_mode = "economic_cutoff_on_demand"
+    else:
+        # Enforce max_spot_fraction cap while preserving On-Demand baseline floor
+        raw_spot = (total_needed - on_demand_bounded).clip(lower=0)
+        max_spot_allowed = np.floor(total_needed * config.max_spot_fraction).astype(int)
+        spot_final = pd.Series(
+            np.minimum(raw_spot.values, max_spot_allowed.values),
+            index=point_forecast.index,
+            dtype=int,
+        )
+        on_demand_final = total_needed - spot_final
+        alloc_mode = (
+            "mixed_spot_on_demand"
+            if (spot_final > 0).any()
+            else "baseline_only_on_demand"
+        )
+
+    od_source = config.on_demand_source or SourceKind.STATIC_CATALOG_ESTIMATE
+    is_sim = not (
+        config.cpu_source.is_live_aws
+        and config.spot_source.is_live_aws
+        and od_source.is_live_aws
+    )
 
     schedule = pd.DataFrame(
         {
             "cpu_forecast": point_forecast,
             "cpu_lower": conf_int["cpu_lower"],
             "cpu_upper": conf_int["cpu_upper"],
-            "on_demand_count": on_demand_needed,
-            "spot_count": spot_needed,
-            "total_instances": on_demand_needed + spot_needed,
+            "on_demand_count": on_demand_final,
+            "spot_count": spot_final,
+            "total_instances": total_needed,
+            "instance_type": selected_instance_type or config.instance_type,
+            "availability_zone": selected_az or (config.availability_zone or "region-aggregate"),
             "spot_price_assumed": float(last_spot_price),
+            "spot_price_p95": p95,
+            "spot_price_risk_adjusted": risk_adj,
+            "on_demand_price_per_hour": od_rate,
+            "allocation_mode": alloc_mode,
+            "cpu_source": config.cpu_source.value,
+            "spot_source": config.spot_source.value,
+            "on_demand_source": od_source.value,
+            "is_simulated": is_sim,
         },
         index=point_forecast.index,
     )
@@ -280,16 +538,15 @@ def build_schedule_from_forecast(
     return schedule
 
 
-def build_schedule(history: pd.DataFrame, spec: dict, config: OptimizerConfig) -> pd.DataFrame:
+def build_schedule(
+    history: pd.DataFrame,
+    spec: dict,
+    config: OptimizerConfig,
+    spot_targets_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """
-    Produces the full 24h provisioning schedule.
-
-    Decision rule:
-      - `on_demand_count` is sized to either `cpu_lower` (`baseline_mode="lower"`,
-        95% CI floor for maximum Spot usage) or `cpu_forecast`
-        (`baseline_mode="point"`, covering expected load on On-Demand).
-      - `spot_count` covers the remaining margin up to `cpu_upper` (95% CI
-        upper bound), so losing Spot capacity only affects upside uncertainty.
+    Produces the full 24h provisioning schedule from history, model spec,
+    and optional granular `spot_targets_df`.
     """
     point_forecast, conf_int = forecast_cpu(
         history,
@@ -297,55 +554,167 @@ def build_schedule(history: pd.DataFrame, spec: dict, config: OptimizerConfig) -
         config.forecast_horizon_hours,
         allow_persisted_spot=config.allow_persisted_spot_exog,
     )
-    last_spot_price = float(history["spot_price_avg"].iloc[-1])
-    return build_schedule_from_forecast(point_forecast, conf_int, last_spot_price, config)
+
+    effective_config = config
+    if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
+        headroom = estimate_burst_headroom_pct(history)
+        if headroom > 0.0:
+            effective_config = OptimizerConfig(
+                instance_type=config.instance_type,
+                region=config.region,
+                availability_zone=config.availability_zone,
+                on_demand_price_per_hour=config.on_demand_price_per_hour,
+                on_demand_source=config.on_demand_source,
+                current_fleet_size=config.current_fleet_size,
+                target_utilization_pct=config.target_utilization_pct,
+                forecast_horizon_hours=config.forecast_horizon_hours,
+                baseline_mode=config.baseline_mode,
+                allow_persisted_spot_exog=config.allow_persisted_spot_exog,
+                min_instances=config.min_instances,
+                max_instances=config.max_instances,
+                burst_headroom_enabled=config.burst_headroom_enabled,
+                burst_headroom_pct=headroom,
+                hysteresis_cpu_pct=config.hysteresis_cpu_pct,
+                max_spot_fraction=config.max_spot_fraction,
+                min_spot_discount_pct=config.min_spot_discount_pct,
+                spot_risk_weight=config.spot_risk_weight,
+                use_live_aws_pricing=config.use_live_aws_pricing,
+                cpu_source=config.cpu_source,
+                spot_source=config.spot_source,
+            )
+
+    if spot_targets_df is not None and not spot_targets_df.empty:
+        manual_od = (
+            effective_config.on_demand_price_per_hour
+            if effective_config.on_demand_source == SourceKind.MANUAL_OVERRIDE
+            else None
+        )
+        try:
+            best_target, _ = select_best_spot_target(
+                spot_targets_df,
+                region=effective_config.region,
+                instance_types=[effective_config.instance_type] if effective_config.instance_type else None,
+                availability_zones=[effective_config.availability_zone] if effective_config.availability_zone else None,
+                risk_weight=effective_config.spot_risk_weight,
+                use_live_aws_pricing=effective_config.use_live_aws_pricing,
+                manual_on_demand_override=manual_od,
+            )
+            effective_config.on_demand_price_per_hour = best_target.on_demand_price
+            effective_config.on_demand_source = best_target.on_demand_source
+            effective_config.spot_source = best_target.spot_source
+            return build_schedule_from_forecast(
+                point_forecast,
+                conf_int,
+                last_spot_price=best_target.spot_median,
+                config=effective_config,
+                spot_p95_price=best_target.spot_p95,
+                spot_risk_adjusted_price=best_target.risk_adjusted_spot_price,
+                selected_instance_type=best_target.instance_type,
+                selected_az=best_target.availability_zone,
+            )
+        except ValueError as exc:
+            log.warning("Granular Spot target selection skipped (%s); using scalar fallback.", exc)
+
+    # Backwards-compatible scalar path using `cloud_metrics_hourly.csv`
+    tail = history.iloc[-min(len(history), 168) :]
+    spot_median = float(tail["spot_price_avg"].median())
+    spot_p95 = float(tail["spot_price_max"].quantile(0.95)) if "spot_price_max" in tail.columns else spot_median
+    risk_adj = spot_median + effective_config.spot_risk_weight * max(0.0, spot_p95 - spot_median)
+    return build_schedule_from_forecast(
+        point_forecast,
+        conf_int,
+        last_spot_price=spot_median,
+        config=effective_config,
+        spot_p95_price=spot_p95,
+        spot_risk_adjusted_price=risk_adj,
+    )
 
 
 # --------------------------------------------------------------------------- #
-# Cost
+# Cost & Risk Evaluation
 # --------------------------------------------------------------------------- #
 def price_schedule(schedule: pd.DataFrame, config: OptimizerConfig) -> pd.DataFrame:
-    """
-    Adds dollar-cost columns to a schedule produced by `build_schedule()`.
-
-    NOTE: `spot_price_assumed` is the persisted-forward price from
-    `build_future_exog()` (see module docstring) — actual future Spot
-    prices will differ. Treat the savings figure here as an illustrative
-    estimate of the *mechanism's* value (mixing Spot into a baseline saves
-    money whenever Spot < On-Demand, which is true almost always by AWS
-    design), not a guaranteed dollar forecast.
-    """
+    """Adds dollar-cost, p95 spike Cost-at-Risk, and interruption fallback columns."""
     out = schedule.copy()
-
-    out["on_demand_cost"] = out["on_demand_count"] * config.on_demand_price_per_hour
+    if "on_demand_price_per_hour" in out.columns:
+        od_rate = out["on_demand_price_per_hour"].astype(float)
+    else:
+        od_rate = float(config.on_demand_price_per_hour or 0.0)
+        out["on_demand_price_per_hour"] = od_rate
+    out["on_demand_cost"] = out["on_demand_count"] * od_rate
     out["spot_cost"] = out["spot_count"] * out["spot_price_assumed"]
+    out["spot_cost_p95"] = out["spot_count"] * out.get("spot_price_p95", out["spot_price_assumed"])
+    out["risk_adjusted_spot_cost"] = out["spot_count"] * out.get(
+        "spot_price_risk_adjusted", out["spot_price_assumed"]
+    )
     out["optimized_total_cost"] = out["on_demand_cost"] + out["spot_cost"]
+    out["p95_spike_total_cost"] = out["on_demand_cost"] + out["spot_cost_p95"]
+    out["risk_adjusted_total_cost"] = out["on_demand_cost"] + out["risk_adjusted_spot_cost"]
 
-    # Naive baseline: run ALL required capacity (worst-case total) as
-    # On-Demand, with no Spot mixed in at all — the counterfactual this
-    # decision engine is meant to beat.
-    out["naive_all_on_demand_cost"] = out["total_instances"] * config.on_demand_price_per_hour
+    # Naive baseline & 1:1 Spot interruption fallback cost (identical upper bound)
+    out["naive_all_on_demand_cost"] = out["total_instances"] * od_rate
+    out["interruption_fallback_cost"] = out["total_instances"] * od_rate
 
     out["savings"] = out["naive_all_on_demand_cost"] - out["optimized_total_cost"]
-    out["savings_pct"] = (out["savings"] / out["naive_all_on_demand_cost"].replace(0, np.nan)) * 100
-
+    out["risk_adjusted_savings"] = (
+        out["naive_all_on_demand_cost"] - out["risk_adjusted_total_cost"]
+    )
+    out["savings_pct"] = (
+        out["savings"] / out["naive_all_on_demand_cost"].replace(0, np.nan)
+    ) * 100
     return out
 
 
 def summarize_savings(priced_schedule: pd.DataFrame) -> dict:
-    total_optimized = priced_schedule["optimized_total_cost"].sum()
-    total_naive = priced_schedule["naive_all_on_demand_cost"].sum()
+    total_optimized = float(priced_schedule["optimized_total_cost"].sum())
+    total_naive = float(priced_schedule["naive_all_on_demand_cost"].sum())
     total_savings = total_naive - total_optimized
-    pct_savings = (total_savings / total_naive * 100) if total_naive > 0 else 0.0
+    pct_savings = (total_savings / total_naive * 100.0) if total_naive > 0 else 0.0
+
+    total_instances_sum = float(priced_schedule["total_instances"].sum())
+    total_spot_sum = float(priced_schedule["spot_count"].sum())
+    spot_exposure_pct = (total_spot_sum / total_instances_sum * 100.0) if total_instances_sum > 0 else 0.0
+
+    p95_total = float(priced_schedule.get("p95_spike_total_cost", priced_schedule["optimized_total_cost"]).sum())
+    risk_adj_savings = float(
+        priced_schedule.get("risk_adjusted_savings", priced_schedule["savings"]).sum()
+    )
+    fallback_total = float(
+        priced_schedule.get("interruption_fallback_cost", priced_schedule["naive_all_on_demand_cost"]).sum()
+    )
+    cutoff_hours = int((priced_schedule.get("allocation_mode", "") == "economic_cutoff_on_demand").sum())
 
     return {
         "horizon_hours": len(priced_schedule),
-        "naive_all_on_demand_cost": round(float(total_naive), 2),
-        "optimized_cost": round(float(total_optimized), 2),
-        "total_savings": round(float(total_savings), 2),
-        "savings_pct": round(float(pct_savings), 2),
+        "naive_all_on_demand_cost": round(total_naive, 2),
+        "optimized_cost": round(total_optimized, 2),
+        "total_savings": round(total_savings, 2),
+        "savings_pct": round(pct_savings, 2),
         "avg_on_demand_instances": round(float(priced_schedule["on_demand_count"].mean()), 2),
         "avg_spot_instances": round(float(priced_schedule["spot_count"].mean()), 2),
+        "spot_exposure_pct": round(spot_exposure_pct, 1),
+        "p95_spike_total_cost": round(p95_total, 2),
+        "interruption_fallback_total_cost": round(fallback_total, 2),
+        "risk_adjusted_savings": round(risk_adj_savings, 2),
+        "economic_cutoff_hours": cutoff_hours,
+        "selected_instance_type": str(priced_schedule["instance_type"].iloc[0])
+        if "instance_type" in priced_schedule.columns
+        else "unknown",
+        "selected_availability_zone": str(priced_schedule["availability_zone"].iloc[0])
+        if "availability_zone" in priced_schedule.columns
+        else "unknown",
+        "cpu_source": str(priced_schedule["cpu_source"].iloc[0])
+        if "cpu_source" in priced_schedule.columns
+        else SourceKind.MOCK_SIMULATED.value,
+        "spot_source": str(priced_schedule["spot_source"].iloc[0])
+        if "spot_source" in priced_schedule.columns
+        else SourceKind.PERSISTED_ESTIMATE.value,
+        "on_demand_source": str(priced_schedule["on_demand_source"].iloc[0])
+        if "on_demand_source" in priced_schedule.columns
+        else SourceKind.STATIC_CATALOG_ESTIMATE.value,
+        "is_simulated": bool(priced_schedule["is_simulated"].iloc[0])
+        if "is_simulated" in priced_schedule.columns
+        else True,
     }
 
 
@@ -356,12 +725,27 @@ def run_optimizer(
     csv_path: str | Path,
     model_path: str | Path | None = None,
     config: OptimizerConfig | None = None,
+    spot_csv_path: str | Path | None = None,
+    provenance_path: str | Path | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     config = config or OptimizerConfig()
+    csv_p = Path(csv_path)
     resolved_model = Path(model_path) if model_path is not None else DEFAULT_MODEL_PATH
-    history = load_history(str(csv_path))
-    spec = load_model_spec(str(resolved_model))
-    schedule = build_schedule(history, spec, config)
+
+    prov_file = Path(provenance_path) if provenance_path else (csv_p.parent / "ingestion_metadata.json")
+    if prov_file.exists():
+        prov = DataProvenance.load(prov_file)
+        config.cpu_source = prov.cpu_source
+        config.spot_source = prov.spot_source
+
+    spot_df = None
+    spot_file = Path(spot_csv_path) if spot_csv_path else (csv_p.parent / "spot_prices_hourly.csv")
+    if spot_file.exists():
+        spot_df = load_spot_targets(spot_file)
+
+    history = load_history(csv_p)
+    spec = load_model_spec(resolved_model)
+    schedule = build_schedule(history, spec, config, spot_targets_df=spot_df)
     priced = price_schedule(schedule, config)
     summary = summarize_savings(priced)
     return priced, summary

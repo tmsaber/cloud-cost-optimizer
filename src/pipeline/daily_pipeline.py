@@ -44,10 +44,14 @@ from src.cost_optimizer import (  # noqa: E402
     DEFAULT_MODEL_PATH as MODEL_PATH,
     OptimizerConfig,
     build_schedule_from_forecast,
+    estimate_burst_headroom_pct,
+    load_spot_targets,
     price_schedule,
+    select_best_spot_target,
     summarize_savings,
 )
 from src.data.contract import assert_no_leakage, check_freshness, validate_contract  # noqa: E402
+from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -98,10 +102,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=8.0,
         help="Trigger automatic model refit if rolling backfilled MAE exceeds this value.",
     )
-    p.add_argument("--on-demand-price", type=float, default=0.17)
+    p.add_argument(
+        "--on-demand-price",
+        type=float,
+        default=None,
+        help="Optional manual On-Demand $/hr override (auto-resolved from pricing catalog if omitted).",
+    )
     p.add_argument("--fleet-size", type=int, default=4)
     p.add_argument("--target-utilization", type=float, default=70.0)
     p.add_argument("--baseline-mode", choices=("lower", "point"), default="lower")
+    p.add_argument("--min-instances", type=int, default=1)
+    p.add_argument("--max-instances", type=int, default=None)
+    p.add_argument("--max-spot-fraction", type=float, default=0.65)
+    p.add_argument("--hysteresis-cpu-pct", type=float, default=3.0)
     p.add_argument(
         "--max-data-age-hours",
         type=float,
@@ -382,6 +395,9 @@ def save_schedule(
     config: OptimizerConfig,
     predictions_dir: Path | None = None,
     run_date: str | None = None,
+    spot_csv_path: Path | None = None,
+    provenance_path: Path | None = None,
+    eligible_instance_types: list[str] | None = None,
 ) -> tuple[Path, pd.DataFrame, dict]:
     pred_dir = predictions_dir or PREDICTIONS_DIR
     idx = pd.DatetimeIndex(pd.to_datetime(predictions["target_timestamp"], utc=True))
@@ -394,8 +410,63 @@ def save_schedule(
         index=idx,
     )
     data_end_ts = pd.to_datetime(history["timestamp"], utc=True).max()
-    last_spot_price = float(history.sort_values("timestamp")["spot_price_avg"].iloc[-1])
-    schedule = build_schedule_from_forecast(point_forecast, conf_int, last_spot_price, config)
+
+    prov_file = provenance_path or (CSV_PATH.parent / "ingestion_metadata.json")
+    if prov_file.exists():
+        prov = DataProvenance.load(prov_file)
+        config.cpu_source = prov.cpu_source
+        config.spot_source = prov.spot_source
+
+    if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
+        config.burst_headroom_pct = estimate_burst_headroom_pct(history)
+
+    spot_file = spot_csv_path or (CSV_PATH.parent / "spot_prices_hourly.csv")
+    selected_itype = None
+    selected_az = None
+    spot_p95 = None
+    spot_risk_adj = None
+    if spot_file.exists():
+        spot_targets = load_spot_targets(spot_file)
+        if not spot_targets.empty:
+            manual_od = (
+                config.on_demand_price_per_hour
+                if config.on_demand_source == SourceKind.MANUAL_OVERRIDE
+                else None
+            )
+            best, _ = select_best_spot_target(
+                spot_targets,
+                region=config.region,
+                instance_types=eligible_instance_types or ([config.instance_type] if config.instance_type else None),
+                risk_weight=config.spot_risk_weight,
+                use_live_aws_pricing=config.use_live_aws_pricing,
+                manual_on_demand_override=manual_od,
+            )
+            last_spot_price = best.spot_median
+            spot_p95 = best.spot_p95
+            spot_risk_adj = best.risk_adjusted_spot_price
+            selected_itype = best.instance_type
+            selected_az = best.availability_zone
+            config.on_demand_price_per_hour = best.on_demand_price
+            config.on_demand_source = best.on_demand_source
+            config.spot_source = best.spot_source
+        else:
+            last_spot_price = float(history.sort_values("timestamp")["spot_price_avg"].iloc[-1])
+    else:
+        sorted_hist = history.sort_values("timestamp").iloc[-min(len(history), 168) :]
+        last_spot_price = float(sorted_hist["spot_price_avg"].median())
+        if "spot_price_max" in sorted_hist.columns:
+            spot_p95 = float(sorted_hist["spot_price_max"].quantile(0.95))
+
+    schedule = build_schedule_from_forecast(
+        point_forecast,
+        conf_int,
+        last_spot_price,
+        config,
+        spot_p95_price=spot_p95,
+        spot_risk_adjusted_price=spot_risk_adj,
+        selected_instance_type=selected_itype,
+        selected_az=selected_az,
+    )
     priced = price_schedule(schedule, config)
     priced["data_end_timestamp"] = data_end_ts
     summary = summarize_savings(priced)
@@ -458,13 +529,25 @@ def main(argv: list[str] | None = None) -> int:
         data_end_timestamp=freshness.last_timestamp,
     )
 
+    instance_types = [t.strip() for t in args.instance_types.split(",") if t.strip()]
     opt_config = OptimizerConfig(
+        instance_type=instance_types[0] if instance_types else "c5.xlarge",
+        region=args.region,
         on_demand_price_per_hour=args.on_demand_price,
         current_fleet_size=args.fleet_size,
         target_utilization_pct=args.target_utilization,
         baseline_mode=args.baseline_mode,
+        min_instances=args.min_instances,
+        max_instances=args.max_instances,
+        max_spot_fraction=args.max_spot_fraction,
+        hysteresis_cpu_pct=args.hysteresis_cpu_pct,
     )
-    schedule_path, _, summary = save_schedule(history, predictions, opt_config)
+    schedule_path, _, summary = save_schedule(
+        history,
+        predictions,
+        opt_config,
+        eligible_instance_types=instance_types or None,
+    )
 
     log.info("=== Daily pipeline complete ===")
     log.info(

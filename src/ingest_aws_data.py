@@ -56,6 +56,12 @@ import pandas as pd
 from dotenv import load_dotenv
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.data.provenance import DataProvenance, SourceKind
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -63,7 +69,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("ingest_aws_data")
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = REPO_ROOT / "data" / "raw"
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 MOCK_EPOCH = datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)
@@ -414,6 +419,40 @@ def aggregate_spot_prices(spot_df: pd.DataFrame) -> pd.DataFrame:
     return agg
 
 
+def aggregate_spot_prices_by_target(
+    spot_df: pd.DataFrame,
+    price_source: SourceKind = SourceKind.MOCK_SIMULATED,
+) -> pd.DataFrame:
+    """
+    Aggregates raw Spot history per `(timestamp, instance_type, availability_zone)`
+    hourly bucket instead of collapsing across heterogeneous instance types/AZs.
+    """
+    cols = [
+        "timestamp",
+        "instance_type",
+        "availability_zone",
+        "spot_price_avg",
+        "spot_price_max",
+        "price_source",
+    ]
+    if spot_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    hourly = spot_df.copy()
+    hourly["timestamp"] = pd.to_datetime(hourly["timestamp"], utc=True).dt.floor("h")
+    agg = (
+        hourly.groupby(["timestamp", "instance_type", "availability_zone"], as_index=False)
+        .agg(
+            spot_price_avg=("spot_price", "mean"),
+            spot_price_max=("spot_price", "max"),
+        )
+        .sort_values(["timestamp", "instance_type", "availability_zone"])
+        .reset_index(drop=True)
+    )
+    agg["price_source"] = price_source.value
+    return agg
+
+
 def build_hourly_index(start: datetime, end: datetime) -> pd.DataFrame:
     idx = pd.date_range(start.replace(minute=0, second=0, microsecond=0), end, freq="1h", tz="UTC")
     return pd.DataFrame({"timestamp": idx})
@@ -524,11 +563,32 @@ def run_ingestion(
     spot_agg_df = aggregate_spot_prices(spot_raw)
     final_df = merge_and_clean(cpu_df, spot_agg_df, start, end)
 
+    source_kind = SourceKind.MOCK_SIMULATED if use_mock else SourceKind.AWS_LIVE
+    spot_by_target_df = aggregate_spot_prices_by_target(spot_raw, price_source=source_kind)
+    spot_by_target_path = out_path.parent / "spot_prices_hourly.csv"
+    spot_by_target_df.to_csv(spot_by_target_path, index=False)
+
+    provenance = DataProvenance(
+        cpu_source=source_kind,
+        spot_source=source_kind,
+        on_demand_source=SourceKind.STATIC_CATALOG_ESTIMATE,
+        region=region,
+    )
+    provenance_path = out_path.parent / "ingestion_metadata.json"
+    provenance.save(provenance_path)
+
     missing_report = final_df.isna().mean().round(3)
     log.info("Post-merge missing-value fraction per column:\n%s", missing_report.to_string())
 
     final_df.to_csv(out_path, index=False)
-    log.info("Wrote %d hourly rows to %s", len(final_df), out_path)
+    log.info(
+        "Wrote %d hourly rows to %s (source=%s) and %d per-type/AZ Spot rows to %s",
+        len(final_df),
+        out_path,
+        source_kind.value,
+        len(spot_by_target_df),
+        spot_by_target_path,
+    )
     log.info("Columns: %s", list(final_df.columns))
     return final_df
 
