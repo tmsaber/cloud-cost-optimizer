@@ -6,6 +6,7 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 data/raw/*.csv
+data/raw/nab/*.csv
 data/processed/*.csv
 data/predictions/*.csv
 .venv/
