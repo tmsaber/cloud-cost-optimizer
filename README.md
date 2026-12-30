@@ -26,21 +26,29 @@ cloud-cost-optimizer/
 │   └── 05_xgboost_vs_sarimax.ipynb  # Direct multi-horizon XGBoost challenger
 ├── src/
 │   ├── ingest_aws_data.py           # AWS CloudWatch + EC2 Spot ingestion (--mock supported)
-│   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule & savings engine
+│   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule, sizing & champion forecast
 │   ├── data/
-│   │   ├── contract.py              # Schema validation + forecast-time leakage guard
+│   │   ├── contract.py              # Schema validation + forecast-time leakage & freshness guard
 │   │   ├── provenance.py            # Explicit live vs mock/catalog/override source tags
 │   │   └── nab_loader.py            # Curated AWS NAB trace loader & 1h contract adapter
 │   ├── features/
 │   │   └── build_features.py        # Leakage-free origin-relative lag features
+│   ├── mlops/
+│   │   ├── drift.py                 # KS two-sample, PSI & residual bias/MAE drift detection
+│   │   ├── tracking.py              # Local MLflow experiment & artifact tracking (mlruns/)
+│   │   ├── registry.py              # Atomic versioned model registry & rollback (model_registry/)
+│   │   └── lifecycle.py             # Champion/Challenger gates, warm-start CV & rollback CLI
 │   ├── models/
 │   │   ├── xgboost_model.py         # Direct multi-horizon XGBoost challenger
 │   │   └── champion_challenger.py   # MAE-threshold promotion gate
 │   ├── pricing/
 │   │   └── aws_pricing.py           # Regional On-Demand catalog + AWS Price List API resolver
 │   └── pipeline/
-│       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> forecast -> schedule
+│       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> drift/retrain -> forecast
 │       └── nab_validation.py        # Walk-forward & anomaly validation on real NAB AWS traces
+├── model_registry/                  # Local versioned artifacts (v0001 seeded from production SARIMAX)
+├── scripts/
+│   └── run_daily.ps1                # Local Windows Task Scheduler daily runner (--mock default)
 ├── tests/
 │   ├── test_contract.py
 │   ├── test_ingest.py               # Pure helpers + moto-mocked AWS tests
@@ -49,9 +57,15 @@ cloud-cost-optimizer/
 │   ├── test_champion_challenger.py
 │   ├── test_cost_optimizer.py
 │   ├── test_daily_pipeline.py
+│   ├── test_mlops_drift.py          # KS, PSI & residual bias/MAE drift detection tests
+│   ├── test_mlops_tracking.py       # Local MLflow tracking & artifact logging tests
+│   ├── test_mlops_registry.py       # Versioned registry, integrity & rollback tests
+│   ├── test_mlops_lifecycle.py      # Promotion gates, warm-start CV & scheduling tests
 │   ├── test_nab_validation.py       # Offline NAB resampling & evaluation tests
 │   └── test_streamlit_app.py        # Streamlit AppTest smoke suite
-├── .github/workflows/ci.yml
+├── .github/workflows/
+│   ├── ci.yml
+│   └── daily_forecast.yml           # Scheduled & manual deterministic mock forecast workflow
 ├── pyproject.toml
 └── requirements.txt
 ```
@@ -158,16 +172,54 @@ pytest tests/ -v
   with an economic cutoff (`min_spot_discount_pct`) and `max_spot_fraction`
   cap, rather than a separate Spot price time-series forecast model.
 
+## MLOps Lifecycle, Registry & Scheduling
+
+- **Experiment tracking (`src/mlops/tracking.py`):** Uses local `mlflow-skinny` (`mlruns/`) to log parameters, walk-forward CV MAE, untouched 24h holdout MAE, Seasonal-24h Naive baseline MAE, convergence/contract checks, and serialized candidate artifacts without paid cloud services.
+- **Versioned registry (`src/mlops/registry.py`, `model_registry/`):** `v0001` is seeded from `models/production/sarimax_cpu_model.pkl` with SHA-256 checksum verification. Every registered version artifact is immutable under `model_registry/versions/`, `registry.json` updates atomically via `os.replace`, and `models/production/sarimax_cpu_model.pkl` remains untouched as the fallback baseline.
+- **Champion/Challenger promotion gates (`src/mlops/lifecycle.py`):** Evaluates both SARIMAX and XGBoost challengers chronologically (walk-forward CV + untouched 24h holdout). A candidate is promoted **only** if all gates pass:
+  1. Valid data contract & leakage check passed
+  2. Model converged cleanly & produced finite predictions
+  3. CV MAE improves over the active champion by `>= 3.0%`
+  4. Holdout MAE does not regress beyond tolerance vs. the active champion
+  5. CV MAE strictly beats the Seasonal-24h Naive baseline
+  Failed or non-improving candidates are logged in `registry.json` and MLflow with explicit rejection reasons while keeping the active champion intact.
+- **Daily pipeline & drift-triggered retraining (`src/pipeline/daily_pipeline.py`, `src/mlops/drift.py`):** Monitors backfilled rolling MAE (`--drift-mae-threshold`), systematic residual bias, and statistical distribution shift (`cpu_avg` 7-day window vs. baseline via Kolmogorov–Smirnov KS test + Population Stability Index PSI via `--drift-psi-threshold` / `--drift-ks-threshold`). Champion SARIMAX evaluation uses frozen state-space filtering (`mod.filter(params)`) while SARIMAX candidates warm-start from active champion parameters (`--n-folds`, `--sarimax-maxiter`). If retraining fails or no candidate passes all gates, the active champion is preserved.
+- **CLI & scheduling commands:**
+
+```bash
+# Inspect active champion, version history, and lifecycle events
+python -m src.mlops.lifecycle status
+
+# Run KS / PSI statistical & residual drift analysis
+python -m src.mlops.drift --csv data/processed/cloud_metrics_hourly.csv
+
+# Evaluate challengers manually against the latest CSV (supports --n-folds & --sarimax-maxiter)
+python -m src.mlops.lifecycle retrain --csv data/processed/cloud_metrics_hourly.csv --n-folds 5 --sarimax-maxiter 200
+
+# Safely roll back active champion to the previous version (or --version v0001)
+python -m src.mlops.lifecycle rollback
+
+# Run the daily pipeline with mock data and drift-triggered evaluation
+python -m src.pipeline.daily_pipeline --mock --retrain
+```
+
+```powershell
+# Local Windows PowerShell runner (uses mock mode by default; logs under logs/)
+.\scripts\run_daily.ps1 -Retrain
+
+# Register a daily Windows Task Scheduler job (runs at 06:00 daily)
+schtasks /Create /TN "CloudCostOptimizerDaily" /TR "powershell.exe -ExecutionPolicy Bypass -File C:\Users\PMS\Desktop\project\cloud-cost-optimizer\scripts\run_daily.ps1" /SC DAILY /ST 06:00 /F
+```
+
+- **GitHub Actions scheduling (`.github/workflows/daily_forecast.yml`):** Runs daily on cron (`0 6 * * *`) or manual `workflow_dispatch` strictly with deterministic `--mock` data (no live AWS credentials or paid infrastructure) and uploads forecast, schedule, and lifecycle reports as workflow artifacts.
+
 ## Roadmap & MLOps Status
 
 - [x] Step 1 — AWS ingestion + deterministic mock stream (`src/ingest_aws_data.py`)
 - [x] Step 2 — EDA, stationarity testing, leakage-free SARIMAX (`02`, `03`)
 - [x] Step 3 — Risk-aware cost optimization & Spot placement engine (`src/cost_optimizer.py`, `src/pricing/aws_pricing.py`)
 - [x] Step 4 — Champion/Challenger backtesting (`05`) + real-trace NAB validation (`nab_validation.py`)
-- [x] Step 5 — Multi-tab Streamlit operational dashboard with provenance & risk views (`app/streamlit_app.py`)
+- [x] Step 5 — Multi-tab Streamlit operational dashboard with provenance, risk & MLOps Lifecycle views (`app/streamlit_app.py`)
 - [ ] Level 4 (Production MLOps) — **partial**:
-  - **Done:** data contract & freshness guard (`src/data/contract.py`), explicit provenance tags (`src/data/provenance.py`), prediction store (`data/predictions/`), actuals backfill, simple MAE-based refit trigger (`--drift-mae-threshold`), independent Git repo, and verified push/PR GitHub Actions CI (`.github/workflows/ci.yml`).
-  - **Next priorities:**
-    1. **Live AWS ASG Verification:** Run `daily_pipeline.py --no-mock` with live AWS Price List API (`use_live_aws_pricing=True`) against a real sandbox ASG.
-    2. **Spot Price Forecasting:** Add a dedicated short-horizon Spot price forecast model instead of trailing median/p95 risk estimates.
-    3. **Full MLOps:** Scheduled daily runs, MLflow tracking, model versioning and rollback, KS/PSI drift tests, automated champion/challenger promotion, and Docker packaging.
+  - **Done:** data contract & freshness guard (`src/data/contract.py`), explicit provenance tags (`src/data/provenance.py`), prediction store (`data/predictions/`), actuals backfill, KS/PSI statistical & residual MAE/bias drift detection (`src/mlops/drift.py`), local MLflow tracking (`src/mlops/tracking.py`), immutable versioned registry & rollback (`src/mlops/registry.py`), strict chronological Champion/Challenger promotion gates with frozen champion filtering & warm-start SARIMAX CV (`src/mlops/lifecycle.py`), PowerShell & GitHub Actions mock scheduling (`scripts/run_daily.ps1`, `.github/workflows/daily_forecast.yml`), independent Git repo, and verified push/PR GitHub Actions CI (`.github/workflows/ci.yml`).
+  - **Not done / remaining limitations:** Live AWS ASG & AWS Price List verification against real infrastructure, dedicated short-horizon Spot price forecasting model, and Docker container packaging.

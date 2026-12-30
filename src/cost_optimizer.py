@@ -27,7 +27,7 @@ import logging
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -234,6 +234,42 @@ def forecast_cpu(
     conf_int = forecast_obj.conf_int(alpha=0.05).clip(lower=0, upper=100)
     conf_int.columns = ["cpu_lower", "cpu_upper"]
     return point_forecast, conf_int
+
+
+def forecast_with_champion(
+    history: pd.DataFrame,
+    model_type: str,
+    artifact: Any,
+    horizon: int = 24,
+    metrics: dict[str, float] | None = None,
+    allow_persisted_spot: bool = False,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """
+    Unified forecasting adapter supporting both SARIMAX and XGBoost champions
+    loaded from the versioned model registry.
+    """
+    if model_type == "sarimax":
+        return forecast_cpu(
+            history,
+            artifact,
+            horizon=horizon,
+            allow_persisted_spot=allow_persisted_spot,
+        )
+    if model_type == "xgboost":
+        from src.models.xgboost_model import forecast_xgboost
+
+        point = forecast_xgboost(artifact, history["cpu_avg"], horizon=horizon).clip(lower=0, upper=100)
+        rmse = float((metrics or {}).get("cv_rmse") or (metrics or {}).get("test_rmse") or 4.0)
+        half_width = 1.96 * max(0.5, rmse)
+        conf_int = pd.DataFrame(
+            {
+                "cpu_lower": (point - half_width).clip(lower=0, upper=100),
+                "cpu_upper": (point + half_width).clip(lower=0, upper=100),
+            },
+            index=point.index,
+        )
+        return point, conf_int
+    raise ValueError(f"Unsupported champion model_type: {model_type!r}")
 
 
 # --------------------------------------------------------------------------- #

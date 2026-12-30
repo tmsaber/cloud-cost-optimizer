@@ -22,6 +22,7 @@ pyarrow==25.0.0        # pin compatible with numpy==1.26.4 (>=26 requires numpy>
 # --- Config & utils ---
 PyYAML==6.0.2
 tenacity==8.5.0        # retry/backoff for AWS API throttling
+mlflow-skinny==2.22.5  # local experiment tracking compatible with numpy==1.26.4 & pyarrow==25.0.0
 
 # --- Testing ---
 pytest==8.3.2

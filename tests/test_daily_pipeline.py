@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 import pytest
 
-from src.cost_optimizer import OptimizerConfig
+from src.cost_optimizer import DEFAULT_MODEL_PATH, OptimizerConfig
+from src.mlops.registry import get_active_champion, load_manifest
 from src.pipeline import daily_pipeline
 from src.pipeline.daily_pipeline import (
     backfill_predictions,
@@ -151,3 +152,110 @@ def test_daily_pipeline_allow_stale_warns_and_writes_data_end_timestamp(tmp_path
     assert {"cpu_source", "spot_source", "on_demand_source", "is_simulated", "allocation_mode"}.issubset(s_df.columns)
     assert f_df["data_end_timestamp"].notna().all()
     assert s_df["data_end_timestamp"].notna().all()
+    assert "champion_version" in f_df.columns
+    assert "champion_version" in s_df.columns
+
+
+def test_daily_pipeline_mae_drift_triggers_lifecycle_and_preserves_champion_on_rejection(
+    tmp_path, monkeypatch
+):
+    if not CSV_PATH.exists() or not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Sample CSV or production model missing.")
+
+    import hashlib
+
+    prod_hash_before = hashlib.sha256(DEFAULT_MODEL_PATH.read_bytes()).hexdigest()
+
+    df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
+    csv_copy = tmp_path / "cloud_metrics_hourly.csv"
+    df.to_csv(csv_copy, index=False)
+
+    pred_dir = tmp_path / "preds"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    # Create prior prediction file with large MAE (25.0 > 8.0 threshold) to trigger drift retraining
+    sample_ts = df["timestamp"].iloc[-10:-6]
+    pd.DataFrame(
+        {
+            "forecast_id": [f"f-{i}" for i in range(4)],
+            "forecast_created_at": ["2026-09-20T00:00:00+00:00"] * 4,
+            "target_timestamp": sample_ts,
+            "predicted_value": [99.0, 99.0, 99.0, 99.0],
+            "lower_bound": [90.0] * 4,
+            "upper_bound": [100.0] * 4,
+            "model_name": ["sarimax"] * 4,
+            "model_version": ["(1, 1, 1)x(1, 1, 1, 24)"] * 4,
+            "actual_value": [pd.NA] * 4,
+            "error": [pd.NA] * 4,
+            "absolute_error": [pd.NA] * 4,
+            "percentage_error": [pd.NA] * 4,
+        }
+    ).to_csv(pred_dir / "forecast_prior.csv", index=False)
+
+    reg_dir = tmp_path / "registry"
+    ml_dir = tmp_path / "mlruns"
+    monkeypatch.setattr(daily_pipeline, "CSV_PATH", csv_copy)
+    monkeypatch.setattr(daily_pipeline, "PREDICTIONS_DIR", pred_dir)
+    monkeypatch.setattr(daily_pipeline, "REGISTRY_DIR", reg_dir)
+    monkeypatch.setattr(daily_pipeline, "MLRUNS_DIR", ml_dir)
+
+    called = {}
+
+    def _mock_retrain(history, registry_dir, tracking_dir, seed_model_path, trigger_reason):
+        from src.mlops.lifecycle import LifecycleReport
+
+        called["trigger_reason"] = trigger_reason
+        return LifecycleReport(
+            champion_before="v0001",
+            champion_after="v0001",
+            promoted_version=None,
+            status="kept_champion",
+        )
+
+    monkeypatch.setattr(daily_pipeline, "retrain_and_evaluate", _mock_retrain)
+
+    rc = daily_pipeline.main(
+        ["--skip-ingest", "--allow-stale", "--drift-mae-threshold", "8.0"]
+    )
+    assert rc == 0
+    assert "mae_drift" in called["trigger_reason"]
+    assert get_active_champion(reg_dir).version_id == "v0001"
+    assert hashlib.sha256(DEFAULT_MODEL_PATH.read_bytes()).hexdigest() == prod_hash_before
+
+
+def test_daily_pipeline_statistical_ks_psi_drift_triggers_retraining(tmp_path, monkeypatch):
+    if not CSV_PATH.exists() or not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Sample CSV or production model missing.")
+
+    df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
+    # Shift last 168h upward so KS/PSI clearly exceed thresholds without any backfill MAE breach
+    df.loc[df.index[-168:], "cpu_avg"] = 95.0
+    csv_copy = tmp_path / "cloud_metrics_hourly.csv"
+    df.to_csv(csv_copy, index=False)
+
+    pred_dir = tmp_path / "preds"
+    reg_dir = tmp_path / "registry"
+    ml_dir = tmp_path / "mlruns"
+    monkeypatch.setattr(daily_pipeline, "CSV_PATH", csv_copy)
+    monkeypatch.setattr(daily_pipeline, "PREDICTIONS_DIR", pred_dir)
+    monkeypatch.setattr(daily_pipeline, "REGISTRY_DIR", reg_dir)
+    monkeypatch.setattr(daily_pipeline, "MLRUNS_DIR", ml_dir)
+
+    called = {}
+
+    def _mock_retrain(history, registry_dir, tracking_dir, seed_model_path, trigger_reason):
+        from src.mlops.lifecycle import LifecycleReport
+
+        called["trigger_reason"] = trigger_reason
+        return LifecycleReport(
+            champion_before="v0001",
+            champion_after="v0001",
+            promoted_version=None,
+            status="kept_champion",
+        )
+
+    monkeypatch.setattr(daily_pipeline, "retrain_and_evaluate", _mock_retrain)
+
+    rc = daily_pipeline.main(["--skip-ingest", "--allow-stale"])
+    assert rc == 0
+    assert "statistical_drift" in called["trigger_reason"]
+    assert "cpu_psi" in called["trigger_reason"]

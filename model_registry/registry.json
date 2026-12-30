@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "active_champion_version": "v0001",
+  "versions": {
+    "v0001": {
+      "version_id": "v0001",
+      "model_type": "sarimax",
+      "artifact_rel_path": "versions/v0001_sarimax.pkl",
+      "artifact_sha256": "744f544fd5e7e55a9323097b0a1bad4652e1327b4aa5140645862fdeac59e8f4",
+      "status": "champion",
+      "created_at": "2026-12-30T20:20:50.311479+00:00",
+      "metrics": {},
+      "mlflow_run_id": null,
+      "metadata": {
+        "order": [
+          1,
+          1,
+          1
+        ],
+        "seasonal_order": [
+          1,
+          1,
+          1,
+          24
+        ],
+        "exog_columns": [
+          "is_weekend"
+        ],
+        "converged": true,
+        "seeded_from": "C:\\Users\\PMS\\Desktop\\project\\cloud-cost-optimizer\\models\\production\\sarimax_cpu_model.pkl"
+      }
+    }
+  },
+  "history": [
+    {
+      "timestamp": "2026-12-30T20:20:50.311479+00:00",
+      "action": "init_seed",
+      "version_id": "v0001",
+      "previous_champion": null,
+      "reason": "Seeded initial SARIMAX champion from production model."
+    }
+  ]
+}
