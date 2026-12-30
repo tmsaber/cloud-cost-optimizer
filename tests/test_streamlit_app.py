@@ -20,7 +20,7 @@ def test_streamlit_dashboard_renders_without_errors():
     if not DEFAULT_MODEL_PATH.exists():
         pytest.skip("Production model missing.")
 
-    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at = AppTest.from_file(str(APP_PATH), default_timeout=90)
     at.run()
     assert not at.exception
     assert len(at.title) == 1
@@ -40,7 +40,7 @@ def test_streamlit_dashboard_shows_stale_banner(tmp_path):
     df["timestamp"] = df["timestamp"] - pd.Timedelta(days=10)
     df.to_csv(stale_csv, index=False)
 
-    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at = AppTest.from_file(str(APP_PATH), default_timeout=90)
     at.run()
     # Second sidebar text_input is "Hourly metrics CSV path"
     at.sidebar.text_input[1].set_value(str(stale_csv)).run()

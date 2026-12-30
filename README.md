@@ -28,14 +28,16 @@ cloud-cost-optimizer/
 │   ├── ingest_aws_data.py           # AWS CloudWatch + EC2 Spot ingestion (--mock supported)
 │   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule & savings engine
 │   ├── data/
-│   │   └── contract.py              # Schema validation + forecast-time leakage guard
+│   │   ├── contract.py              # Schema validation + forecast-time leakage guard
+│   │   └── nab_loader.py            # Curated AWS NAB trace loader & 1h contract adapter
 │   ├── features/
 │   │   └── build_features.py        # Leakage-free origin-relative lag features
 │   ├── models/
 │   │   ├── xgboost_model.py         # Direct multi-horizon XGBoost challenger
 │   │   └── champion_challenger.py   # MAE-threshold promotion gate
 │   └── pipeline/
-│       └── daily_pipeline.py        # Automated ingest -> validate -> backfill -> forecast -> schedule
+│       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> forecast -> schedule
+│       └── nab_validation.py        # Walk-forward & anomaly validation on real NAB AWS traces
 ├── tests/
 │   ├── test_contract.py
 │   ├── test_ingest.py               # Pure helpers + moto-mocked AWS tests
@@ -43,6 +45,7 @@ cloud-cost-optimizer/
 │   ├── test_champion_challenger.py
 │   ├── test_cost_optimizer.py
 │   ├── test_daily_pipeline.py
+│   ├── test_nab_validation.py       # Offline NAB resampling & evaluation tests
 │   └── test_streamlit_app.py        # Streamlit AppTest smoke suite
 ├── .github/workflows/ci.yml
 ├── pyproject.toml
@@ -113,13 +116,29 @@ python -m src.pipeline.daily_pipeline --skip-ingest
 streamlit run app/streamlit_app.py
 ```
 
-## 4. Tests
+## 4. Real-Trace Validation (Numenta Anomaly Benchmark)
+
+To validate forecasting, champion/challenger gating, and drift behavior on real AWS CloudWatch CPU/ASG traces (without live AWS credentials), run the curated 3-trace NAB suite (`ec2_5f5533`, `grok_asg`, `asg_misconfig`):
+
+```bash
+python -m src.pipeline.nab_validation --datasets ec2_5f5533 grok_asg asg_misconfig
+```
+
+Observed benchmark results (5-fold expanding walk-forward CV + untouched 24h test, `exog=["is_weekend"]`):
+
+| Dataset | Role | SARIMAX CV MAE | Seasonal-24h Naive MAE | XGBoost CV MAE | Anomaly vs Normal MAE | Verdict |
+|---|---|---:|---:|---:|---|---|
+| `ec2_5f5533` | Diurnal EC2 baseline (`337h`, `acf24=+0.87`) | `1.234` | `1.231` | `2.038` | `2.800` vs `0.803` | `KEEP SARIMAX` |
+| `grok_asg` | Seasonal AWS ASG (`386h`, `acf24=+0.79`) | `1.168` | `7.335` | `12.403` | `3.114` vs `0.594` | `KEEP SARIMAX` |
+| `asg_misconfig` | ASG regime shift (`720h` window) | `5.100` | `6.396` | `5.681` | `20.857` vs `7.039` | `KEEP SARIMAX` |
+
+## 5. Tests
 
 ```bash
 pytest tests/ -v
 ```
 
-## 5. Known limitations
+## 6. Known limitations
 
 - **ASG fleet history:** CloudWatch has no single historical "ASG CPU" metric.
   `ingest_aws_data.py` pulls per-instance `CPUUtilization` for currently
