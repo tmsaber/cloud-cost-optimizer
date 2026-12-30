@@ -35,6 +35,7 @@ import statsmodels.api as sm
 
 from src.data.contract import assert_no_leakage
 from src.data.provenance import DataProvenance, SourceKind
+from src.models.spot_forecaster import forecast_spot_prices
 from src.pricing.aws_pricing import OnDemandQuote, resolve_on_demand_price
 
 log = logging.getLogger(__name__)
@@ -485,14 +486,17 @@ def build_schedule_from_forecast(
     spot_risk_adjusted_price: float | None = None,
     selected_instance_type: str | None = None,
     selected_az: str | None = None,
+    spot_price_forecast: pd.Series | None = None,
+    spot_p95_forecast: pd.Series | None = None,
+    spot_forecast_method: str = "trailing_quantile",
 ) -> pd.DataFrame:
     """
     Produces a 24h provisioning schedule enforcing:
       - `min_instances` / `max_instances` bounds
       - optional `hysteresis_cpu_pct` deadband
       - `max_spot_fraction` Spot exposure cap (protecting core On-Demand floor)
-      - economic cutoff when risk-adjusted Spot does not beat On-Demand by
-        `min_spot_discount_pct`
+      - per-hour economic cutoff when risk-adjusted Spot does not beat
+        On-Demand by `min_spot_discount_pct`
     """
     baseline_cpu = point_forecast if config.baseline_mode == "point" else conf_int["cpu_lower"]
     on_demand_raw = required_instances(baseline_cpu, config)
@@ -510,36 +514,64 @@ def build_schedule_from_forecast(
         dtype=int,
     )
 
-    p95 = float(spot_p95_price) if spot_p95_price is not None else float(last_spot_price)
-    risk_adj = (
-        float(spot_risk_adjusted_price)
-        if spot_risk_adjusted_price is not None
-        else float(last_spot_price) + config.spot_risk_weight * max(0.0, p95 - float(last_spot_price))
-    )
+    if spot_price_forecast is not None:
+        spot_p50_series = (
+            spot_price_forecast.reindex(point_forecast.index)
+            .fillna(float(last_spot_price))
+            .astype(float)
+        )
+    else:
+        spot_p50_series = pd.Series(float(last_spot_price), index=point_forecast.index, dtype=float)
+
+    scalar_p95 = float(spot_p95_price) if spot_p95_price is not None else float(last_spot_price)
+    if spot_p95_forecast is not None:
+        spot_p95_series = (
+            spot_p95_forecast.reindex(point_forecast.index)
+            .fillna(scalar_p95)
+            .astype(float)
+        )
+        spot_p95_series = pd.Series(
+            np.maximum(spot_p95_series.values, spot_p50_series.values),
+            index=point_forecast.index,
+            dtype=float,
+        )
+    elif spot_price_forecast is not None:
+        spot_p95_series = pd.Series(
+            np.maximum(scalar_p95, spot_p50_series.values),
+            index=point_forecast.index,
+            dtype=float,
+        )
+    else:
+        spot_p95_series = pd.Series(scalar_p95, index=point_forecast.index, dtype=float)
+
+    if spot_price_forecast is None and spot_p95_forecast is None and spot_risk_adjusted_price is not None:
+        risk_adj_series = pd.Series(float(spot_risk_adjusted_price), index=point_forecast.index, dtype=float)
+    else:
+        risk_adj_series = spot_p50_series + config.spot_risk_weight * (
+            spot_p95_series - spot_p50_series
+        ).clip(lower=0.0)
 
     od_rate = float(config.on_demand_price_per_hour or 0.0)
     max_eligible_spot_price = od_rate * (1.0 - config.min_spot_discount_pct)
-    economic_cutoff = risk_adj >= max_eligible_spot_price
+    economic_cutoff_mask = risk_adj_series >= max_eligible_spot_price
 
-    if economic_cutoff:
-        on_demand_final = total_needed.copy()
-        spot_final = pd.Series(0, index=point_forecast.index, dtype=int)
-        alloc_mode = "economic_cutoff_on_demand"
-    else:
-        # Enforce max_spot_fraction cap while preserving On-Demand baseline floor
-        raw_spot = (total_needed - on_demand_bounded).clip(lower=0)
-        max_spot_allowed = np.floor(total_needed * config.max_spot_fraction).astype(int)
-        spot_final = pd.Series(
-            np.minimum(raw_spot.values, max_spot_allowed.values),
-            index=point_forecast.index,
-            dtype=int,
-        )
-        on_demand_final = total_needed - spot_final
-        alloc_mode = (
-            "mixed_spot_on_demand"
-            if (spot_final > 0).any()
-            else "baseline_only_on_demand"
-        )
+    raw_spot = (total_needed - on_demand_bounded).clip(lower=0)
+    max_spot_allowed = np.floor(total_needed * config.max_spot_fraction).astype(int)
+    capped_spot = np.minimum(raw_spot.values, max_spot_allowed.values)
+    spot_vals = np.where(economic_cutoff_mask.values, 0, capped_spot)
+    spot_final = pd.Series(spot_vals, index=point_forecast.index, dtype=int)
+    on_demand_final = total_needed - spot_final
+
+    non_cutoff_mode = (
+        "mixed_spot_on_demand"
+        if (spot_final[~economic_cutoff_mask] > 0).any()
+        else "baseline_only_on_demand"
+    )
+    alloc_modes = np.where(
+        economic_cutoff_mask.values,
+        "economic_cutoff_on_demand",
+        non_cutoff_mode,
+    )
 
     od_source = config.on_demand_source or SourceKind.STATIC_CATALOG_ESTIMATE
     is_sim = not (
@@ -558,11 +590,12 @@ def build_schedule_from_forecast(
             "total_instances": total_needed,
             "instance_type": selected_instance_type or config.instance_type,
             "availability_zone": selected_az or (config.availability_zone or "region-aggregate"),
-            "spot_price_assumed": float(last_spot_price),
-            "spot_price_p95": p95,
-            "spot_price_risk_adjusted": risk_adj,
+            "spot_price_assumed": spot_p50_series,
+            "spot_price_p95": spot_p95_series,
+            "spot_price_risk_adjusted": risk_adj_series,
+            "spot_forecast_method": spot_forecast_method,
             "on_demand_price_per_hour": od_rate,
-            "allocation_mode": alloc_mode,
+            "allocation_mode": alloc_modes,
             "cpu_source": config.cpu_source.value,
             "spot_source": config.spot_source.value,
             "on_demand_source": od_source.value,
@@ -638,6 +671,11 @@ def build_schedule(
             effective_config.on_demand_price_per_hour = best_target.on_demand_price
             effective_config.on_demand_source = best_target.on_demand_source
             effective_config.spot_source = best_target.spot_source
+            target_hist = spot_targets_df[
+                (spot_targets_df["instance_type"] == best_target.instance_type)
+                & (spot_targets_df["availability_zone"] == best_target.availability_zone)
+            ]
+            spot_fc = forecast_spot_prices(target_hist, horizon=effective_config.forecast_horizon_hours)
             return build_schedule_from_forecast(
                 point_forecast,
                 conf_int,
@@ -647,11 +685,15 @@ def build_schedule(
                 spot_risk_adjusted_price=best_target.risk_adjusted_spot_price,
                 selected_instance_type=best_target.instance_type,
                 selected_az=best_target.availability_zone,
+                spot_price_forecast=spot_fc.p50,
+                spot_p95_forecast=spot_fc.p95,
+                spot_forecast_method=spot_fc.method,
             )
         except ValueError as exc:
             log.warning("Granular Spot target selection skipped (%s); using scalar fallback.", exc)
 
     # Backwards-compatible scalar path using `cloud_metrics_hourly.csv`
+    spot_fc = forecast_spot_prices(history, horizon=effective_config.forecast_horizon_hours)
     tail = history.iloc[-min(len(history), 168) :]
     spot_median = float(tail["spot_price_avg"].median())
     spot_p95 = float(tail["spot_price_max"].quantile(0.95)) if "spot_price_max" in tail.columns else spot_median
@@ -663,6 +705,9 @@ def build_schedule(
         config=effective_config,
         spot_p95_price=spot_p95,
         spot_risk_adjusted_price=risk_adj,
+        spot_price_forecast=spot_fc.p50 if spot_fc.method == "xgboost_quantile" else None,
+        spot_p95_forecast=spot_fc.p95 if spot_fc.method == "xgboost_quantile" else None,
+        spot_forecast_method=spot_fc.method,
     )
 
 
@@ -751,6 +796,9 @@ def summarize_savings(priced_schedule: pd.DataFrame) -> dict:
         "is_simulated": bool(priced_schedule["is_simulated"].iloc[0])
         if "is_simulated" in priced_schedule.columns
         else True,
+        "spot_forecast_method": str(priced_schedule["spot_forecast_method"].iloc[0])
+        if "spot_forecast_method" in priced_schedule.columns
+        else "trailing_quantile",
     }
 
 

@@ -1,0 +1,37 @@
+services:
+  pipeline:
+    build: .
+    container_name: cloud-cost-optimizer-pipeline
+    command: >
+      sh -c "python src/ingest_aws_data.py --mock --lookback-days 30 &&
+             python -m src.data.contract data/processed/cloud_metrics_hourly.csv &&
+             python -m src.pipeline.daily_pipeline --skip-ingest"
+    volumes:
+      - ./data:/app/data
+      - ./model_registry:/app/model_registry
+      - ./mlruns:/app/mlruns
+      - ./logs:/app/logs
+    environment:
+      - AWS_DEFAULT_REGION=us-east-1
+
+  dashboard:
+    build: .
+    container_name: cloud-cost-optimizer-dashboard
+    command: >
+      streamlit run app/streamlit_app.py
+      --server.port=8501
+      --server.address=0.0.0.0
+      --server.headless=true
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data:/app/data
+      - ./model_registry:/app/model_registry
+      - ./mlruns:/app/mlruns
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
