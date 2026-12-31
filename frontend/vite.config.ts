@@ -10,6 +10,7 @@ export default defineConfig({
           "react-vendor": ["react", "react-dom"],
           charts: ["recharts"],
           icons: ["lucide-react"],
+          three: ["three"],
         },
       },
     },

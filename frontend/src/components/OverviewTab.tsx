@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   Area,
   Bar,
@@ -13,14 +13,24 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ChevronDown, ChevronUp, Cpu, DollarSign, Download, ShieldAlert, TrendingDown } from "lucide-react";
-import type { CompareStrategiesResponse, OptimizeRequest, OptimizeResponse, SchedulePoint } from "../types";
+import { Box, ChevronDown, ChevronUp, Cpu, DollarSign, Download, ShieldAlert, TrendingDown } from "lucide-react";
+import { api } from "../api";
+import type {
+  CompareStrategiesResponse,
+  OptimizeRequest,
+  OptimizeResponse,
+  OptimizeSurfaceResponse,
+  SchedulePoint,
+} from "../types";
 import { KpiCard } from "./KpiCard";
+
+const TradeOff3DSurface = lazy(() => import("./TradeOff3DSurface"));
 
 interface OverviewTabProps {
   data: OptimizeResponse;
   comparison: CompareStrategiesResponse | null;
   config: OptimizeRequest;
+  onPatchConfig?: (patch: Partial<OptimizeRequest>) => void;
 }
 
 function fmtHour(iso: string): string {
@@ -33,9 +43,26 @@ function fmtDateHour(iso: string): string {
   return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })} ${fmtHour(iso)}`;
 }
 
-export function OverviewTab({ data, comparison, config }: OverviewTabProps) {
+export function OverviewTab({ data, comparison, config, onPatchConfig }: OverviewTabProps) {
   const [tableOpen, setTableOpen] = useState(false);
+  const [tradeoffMode, setTradeoffMode] = useState<"2d" | "3d">("2d");
+  const [surfaceData, setSurfaceData] = useState<OptimizeSurfaceResponse | null>(null);
+  const [loadingSurface, setLoadingSurface] = useState(false);
   const { summary, observed_tail, schedule } = data;
+
+  useEffect(() => {
+    if (tradeoffMode !== "3d") return;
+    const controller = new AbortController();
+    setLoadingSurface(true);
+    api
+      .optimizeSurface(config, controller.signal)
+      .then((res) => setSurfaceData(res))
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      })
+      .finally(() => setLoadingSurface(false));
+    return () => controller.abort();
+  }, [tradeoffMode, config]);
 
   const cpuTimeline = useMemo(() => {
     const obs = observed_tail.map((o) => ({
@@ -350,12 +377,65 @@ export function OverviewTab({ data, comparison, config }: OverviewTabProps) {
                 Compare expected savings, Spot exposure, and p95 spike risk across strategies before applying changes.
               </p>
             </div>
-            <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              {comparison.selected_instance_type} · {comparison.selected_availability_zone}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setTradeoffMode("2d")}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    tradeoffMode === "2d"
+                      ? "bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                  }`}
+                >
+                  Presets Chart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTradeoffMode("3d")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    tradeoffMode === "3d"
+                      ? "bg-blue-600 text-white shadow-sm"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                  }`}
+                >
+                  <Box className="h-3.5 w-3.5" />
+                  3D Trade-Off Explorer
+                </button>
+              </div>
+              <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                {comparison.selected_instance_type} · {comparison.selected_availability_zone}
+              </span>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
+          {tradeoffMode === "3d" ? (
+            loadingSurface && !surfaceData ? (
+              <div className="rounded-xl bg-slate-50 p-8 text-center text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                Evaluating 7×7 Pareto guardrail surface...
+              </div>
+            ) : surfaceData ? (
+              <Suspense
+                fallback={
+                  <div className="rounded-xl bg-slate-50 p-8 text-center text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    Loading 3D Trade-Off Explorer...
+                  </div>
+                }
+              >
+                <TradeOff3DSurface
+                  data={surfaceData}
+                  config={config}
+                  onApplyPoint={(frac, util) =>
+                    onPatchConfig?.({
+                      max_spot_fraction: frac,
+                      target_utilization_pct: util,
+                    })
+                  }
+                />
+              </Suspense>
+            ) : null
+          ) : (
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
             <div className="h-64 xl:col-span-2">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={comparison.strategies} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
@@ -414,6 +494,7 @@ export function OverviewTab({ data, comparison, config }: OverviewTabProps) {
               </table>
             </div>
           </div>
+          )}
         </section>
       ) : null}
 

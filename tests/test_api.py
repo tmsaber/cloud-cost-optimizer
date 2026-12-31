@@ -221,3 +221,13 @@ def test_api_backtest_multi_az_and_savings_plan(tmp_path, monkeypatch):
     assert b_json["summary"]["days_evaluated"] >= 3
     assert len(b_json["days"]) == b_json["summary"]["days_evaluated"]
     assert b_json["summary"]["total_realized_cost"] <= b_json["summary"]["total_all_on_demand_cost"]
+
+    surf = client.post(
+        "/api/optimize-surface",
+        json={"workload": "mock", "region": "us-east-1", "instance_type": "c5.xlarge"},
+    )
+    assert surf.status_code == 200
+    s_json = surf.json()
+    assert len(s_json["points"]) == 49
+    assert any(p["is_pareto"] for p in s_json["points"])
+    assert s_json["recommended_point"]["target_utilization_pct"] <= 75.0

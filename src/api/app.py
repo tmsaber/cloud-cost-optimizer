@@ -721,65 +721,89 @@ def post_backtest(req: BacktestRequest) -> dict[str, Any]:
         return res
 
 
-@app.post("/api/compare-strategies")
-def post_compare_strategies(req: OptimizeRequest) -> dict[str, Any]:
-    """Evaluates Custom vs Balanced vs Max Savings vs High Reliability on one shared forecast."""
-    ctx = _prepare_optimization_context(req)
-    base_cfg: OptimizerConfig = ctx["config"]
+def _clone_optimizer_config(
+    base_cfg: OptimizerConfig,
+    *,
+    target_util: float,
+    baseline_mode: Literal["lower", "point"],
+    max_spot_fraction: float,
+    min_spot_discount_pct: float,
+    hysteresis_cpu_pct: float,
+) -> OptimizerConfig:
     burst_pct = (
         float(base_cfg.burst_headroom_pct)
         if base_cfg.burst_headroom_enabled
         else 0.0
     )
+    return OptimizerConfig(
+        instance_type=base_cfg.instance_type,
+        region=base_cfg.region,
+        on_demand_price_per_hour=base_cfg.on_demand_price_per_hour,
+        on_demand_source=base_cfg.on_demand_source,
+        current_fleet_size=base_cfg.current_fleet_size,
+        target_utilization_pct=target_util,
+        forecast_horizon_hours=base_cfg.forecast_horizon_hours,
+        baseline_mode=baseline_mode,
+        allow_persisted_spot_exog=base_cfg.allow_persisted_spot_exog,
+        min_instances=base_cfg.min_instances,
+        max_instances=base_cfg.max_instances,
+        reserved_instances=base_cfg.reserved_instances,
+        savings_plan_discount_pct=base_cfg.savings_plan_discount_pct,
+        burst_headroom_enabled=base_cfg.burst_headroom_enabled,
+        burst_headroom_pct=burst_pct,
+        hysteresis_cpu_pct=hysteresis_cpu_pct,
+        max_spot_fraction=max_spot_fraction,
+        min_spot_discount_pct=min_spot_discount_pct,
+        spot_risk_weight=base_cfg.spot_risk_weight,
+        spot_az_count=base_cfg.spot_az_count,
+        cpu_source=base_cfg.cpu_source,
+        spot_source=base_cfg.spot_source,
+    )
 
-    def _clone_cfg(
-        target_util: float,
-        baseline_mode: Literal["lower", "point"],
-        max_spot_fraction: float,
-        min_spot_discount_pct: float,
-        hysteresis_cpu_pct: float,
-    ) -> OptimizerConfig:
-        return OptimizerConfig(
-            instance_type=base_cfg.instance_type,
-            region=base_cfg.region,
-            on_demand_price_per_hour=base_cfg.on_demand_price_per_hour,
-            on_demand_source=base_cfg.on_demand_source,
-            current_fleet_size=base_cfg.current_fleet_size,
-            target_utilization_pct=target_util,
-            forecast_horizon_hours=base_cfg.forecast_horizon_hours,
-            baseline_mode=baseline_mode,
-            allow_persisted_spot_exog=base_cfg.allow_persisted_spot_exog,
-            min_instances=base_cfg.min_instances,
-            max_instances=base_cfg.max_instances,
-            reserved_instances=base_cfg.reserved_instances,
-            savings_plan_discount_pct=base_cfg.savings_plan_discount_pct,
-            burst_headroom_enabled=base_cfg.burst_headroom_enabled,
-            burst_headroom_pct=burst_pct,
-            hysteresis_cpu_pct=hysteresis_cpu_pct,
-            max_spot_fraction=max_spot_fraction,
-            min_spot_discount_pct=min_spot_discount_pct,
-            spot_risk_weight=base_cfg.spot_risk_weight,
-            spot_az_count=base_cfg.spot_az_count,
-            cpu_source=base_cfg.cpu_source,
-            spot_source=base_cfg.spot_source,
-        )
+
+@app.post("/api/compare-strategies")
+def post_compare_strategies(req: OptimizeRequest) -> dict[str, Any]:
+    """Evaluates Custom vs Balanced vs Max Savings vs High Reliability on one shared forecast."""
+    ctx = _prepare_optimization_context(req)
+    base_cfg: OptimizerConfig = ctx["config"]
 
     presets: list[tuple[str, str, OptimizerConfig]] = [
         ("Current Custom", "Active simulator slider configuration", base_cfg),
         (
             "Balanced FinOps",
             "70% ceiling · Lower CI floor · 65% max Spot",
-            _clone_cfg(70.0, "lower", 0.65, 0.05, 3.0),
+            _clone_optimizer_config(
+                base_cfg,
+                target_util=70.0,
+                baseline_mode="lower",
+                max_spot_fraction=0.65,
+                min_spot_discount_pct=0.05,
+                hysteresis_cpu_pct=3.0,
+            ),
         ),
         (
             "Max Savings",
             "75% ceiling · Lower CI floor · 80% max Spot",
-            _clone_cfg(75.0, "lower", 0.80, 0.05, 2.0),
+            _clone_optimizer_config(
+                base_cfg,
+                target_util=75.0,
+                baseline_mode="lower",
+                max_spot_fraction=0.80,
+                min_spot_discount_pct=0.05,
+                hysteresis_cpu_pct=2.0,
+            ),
         ),
         (
             "High Reliability",
             "60% ceiling · Point floor · 35% max Spot",
-            _clone_cfg(60.0, "point", 0.35, 0.15, 4.0),
+            _clone_optimizer_config(
+                base_cfg,
+                target_util=60.0,
+                baseline_mode="point",
+                max_spot_fraction=0.35,
+                min_spot_discount_pct=0.15,
+                hysteresis_cpu_pct=4.0,
+            ),
         ),
     ]
 
@@ -811,6 +835,81 @@ def post_compare_strategies(req: OptimizeRequest) -> dict[str, Any]:
         "selected_instance_type": ctx["selected_itype"] or base_cfg.instance_type,
         "selected_availability_zone": ctx["selected_az"] or base_cfg.region,
         "strategies": rows,
+    }
+
+
+@app.post("/api/optimize-surface")
+def post_optimize_surface(req: OptimizeRequest) -> dict[str, Any]:
+    """Sweeps a 7x7 guardrail surface (max_spot_fraction x target_utilization_pct) on the cached forecast."""
+    ctx = _prepare_optimization_context(req)
+    base_cfg: OptimizerConfig = ctx["config"]
+    spot_fractions = [0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0]
+    target_utils = [50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 85.0]
+
+    points: list[dict[str, Any]] = []
+    for util in target_utils:
+        for frac in spot_fractions:
+            cfg = _clone_optimizer_config(
+                base_cfg,
+                target_util=util,
+                baseline_mode=base_cfg.baseline_mode,
+                max_spot_fraction=frac,
+                min_spot_discount_pct=base_cfg.min_spot_discount_pct,
+                hysteresis_cpu_pct=base_cfg.hysteresis_cpu_pct,
+            )
+            _, smry = _run_strategy(ctx, cfg)
+            avg_inst = round(
+                float(smry["avg_on_demand_instances"]) + float(smry["avg_spot_instances"]),
+                2,
+            )
+            points.append(
+                {
+                    "max_spot_fraction": frac,
+                    "spot_cap_pct": int(round(frac * 100)),
+                    "target_utilization_pct": float(util),
+                    "optimized_cost": float(smry["optimized_cost"]),
+                    "total_savings": float(smry["total_savings"]),
+                    "savings_pct": float(smry["savings_pct"]),
+                    "risk_adjusted_savings": float(smry["risk_adjusted_savings"]),
+                    "p95_spike_total_cost": float(smry["p95_spike_total_cost"]),
+                    "spot_exposure_pct": float(smry["spot_exposure_pct"]),
+                    "avg_instances": avg_inst,
+                    "economic_cutoff_hours": int(smry["economic_cutoff_hours"]),
+                    "is_pareto": False,
+                }
+            )
+
+    # Mark Pareto-optimal frontier points: maximize risk-adjusted savings while keeping p95 spend & CPU ceiling low
+    for i, p in enumerate(points):
+        dominated = any(
+            j != i
+            and q["risk_adjusted_savings"] >= p["risk_adjusted_savings"]
+            and q["p95_spike_total_cost"] <= p["p95_spike_total_cost"]
+            and q["target_utilization_pct"] <= p["target_utilization_pct"]
+            and (
+                q["risk_adjusted_savings"] > p["risk_adjusted_savings"]
+                or q["p95_spike_total_cost"] < p["p95_spike_total_cost"]
+                or q["target_utilization_pct"] < p["target_utilization_pct"]
+            )
+            for j, q in enumerate(points)
+        )
+        p["is_pareto"] = not dominated
+
+    safe_candidates = [p for p in points if p["target_utilization_pct"] <= 75.0]
+    pool = safe_candidates if safe_candidates else points
+    recommended = max(
+        pool,
+        key=lambda p: (p["risk_adjusted_savings"], -p["p95_spike_total_cost"], -p["target_utilization_pct"]),
+    )
+
+    return {
+        "workload": req.workload,
+        "selected_instance_type": ctx["selected_itype"] or base_cfg.instance_type,
+        "selected_availability_zone": ctx["selected_az"] or base_cfg.region,
+        "spot_fractions_pct": [int(round(f * 100)) for f in spot_fractions],
+        "target_utils_pct": [int(u) for u in target_utils],
+        "recommended_point": recommended,
+        "points": points,
     }
 
 

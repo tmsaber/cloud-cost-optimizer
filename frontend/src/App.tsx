@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   BarChart3,
+  Boxes,
   Cpu,
   Database,
   History,
@@ -21,6 +22,8 @@ import { OverviewTab } from "./components/OverviewTab";
 import { SidebarControls } from "./components/SidebarControls";
 import { SpotRiskTab } from "./components/SpotRiskTab";
 import { TrackingTab } from "./components/TrackingTab";
+
+const Twin3DTab = lazy(() => import("./components/Twin3DTab"));
 import type {
   BacktestResponse,
   CompareStrategiesResponse,
@@ -32,7 +35,7 @@ import type {
   TrackingResponse,
 } from "./types";
 
-type TabId = "overview" | "spot" | "backtest" | "tracking" | "mlops" | "governance";
+type TabId = "overview" | "spot" | "twin3d" | "backtest" | "tracking" | "mlops" | "governance";
 
 const DEFAULT_CONFIG: OptimizeRequest = {
   workload: "mock",
@@ -57,6 +60,7 @@ const DEFAULT_CONFIG: OptimizeRequest = {
 const TABS: Array<{ id: TabId; label: string; icon: typeof Cpu }> = [
   { id: "overview", label: "Forecast & Schedule", icon: BarChart3 },
   { id: "spot", label: "Spot Placement & Risk", icon: Cpu },
+  { id: "twin3d", label: "3D Cluster Twin", icon: Boxes },
   { id: "backtest", label: "Rolling Backtest", icon: History },
   { id: "tracking", label: "Model Tracking", icon: Activity },
   { id: "mlops", label: "MLOps Lifecycle", icon: ShieldCheck },
@@ -313,9 +317,29 @@ export default function App() {
 
           {/* Active View */}
           {activeTab === "overview" && optData ? (
-            <OverviewTab data={optData} comparison={comparisonData} config={config} />
+            <OverviewTab
+              data={optData}
+              comparison={comparisonData}
+              config={config}
+              onPatchConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+            />
           ) : null}
           {activeTab === "spot" && optData ? <SpotRiskTab data={optData} /> : null}
+          {activeTab === "twin3d" && optData ? (
+            <Suspense
+              fallback={
+                <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                  Loading Blender 3D Infrastructure Twin...
+                </div>
+              }
+            >
+              <Twin3DTab
+                data={optData}
+                config={config}
+                onPatchConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+              />
+            </Suspense>
+          ) : null}
           {activeTab === "backtest" ? (
             <BacktestTab
               data={backtestData}
