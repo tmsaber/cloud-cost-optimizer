@@ -5,6 +5,7 @@ import {
   BarChart3,
   Cpu,
   Database,
+  History,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -13,6 +14,7 @@ import {
   Sun,
 } from "lucide-react";
 import { api } from "./api";
+import { BacktestTab } from "./components/BacktestTab";
 import { GovernanceTab } from "./components/GovernanceTab";
 import { MlopsTab } from "./components/MlopsTab";
 import { OverviewTab } from "./components/OverviewTab";
@@ -20,6 +22,7 @@ import { SidebarControls } from "./components/SidebarControls";
 import { SpotRiskTab } from "./components/SpotRiskTab";
 import { TrackingTab } from "./components/TrackingTab";
 import type {
+  BacktestResponse,
   CompareStrategiesResponse,
   GovernanceResponse,
   MlopsResponse,
@@ -29,7 +32,7 @@ import type {
   TrackingResponse,
 } from "./types";
 
-type TabId = "overview" | "spot" | "tracking" | "mlops" | "governance";
+type TabId = "overview" | "spot" | "backtest" | "tracking" | "mlops" | "governance";
 
 const DEFAULT_CONFIG: OptimizeRequest = {
   workload: "mock",
@@ -41,16 +44,20 @@ const DEFAULT_CONFIG: OptimizeRequest = {
   baseline_mode: "lower",
   min_instances: 1,
   max_instances: 12,
+  reserved_instances: 0,
+  savings_plan_discount_pct: 0.3,
   max_spot_fraction: 0.65,
   min_spot_discount_pct: 0.05,
   hysteresis_cpu_pct: 3.0,
   burst_headroom_enabled: true,
   spot_risk_weight: 0.5,
+  spot_az_count: 1,
 };
 
 const TABS: Array<{ id: TabId; label: string; icon: typeof Cpu }> = [
   { id: "overview", label: "Forecast & Schedule", icon: BarChart3 },
   { id: "spot", label: "Spot Placement & Risk", icon: Cpu },
+  { id: "backtest", label: "Rolling Backtest", icon: History },
   { id: "tracking", label: "Model Tracking", icon: Activity },
   { id: "mlops", label: "MLOps Lifecycle", icon: ShieldCheck },
   { id: "governance", label: "Contract & Provenance", icon: Database },
@@ -65,6 +72,9 @@ export default function App() {
   const [options, setOptions] = useState<OptionsResponse | null>(null);
   const [optData, setOptData] = useState<OptimizeResponse | null>(null);
   const [comparisonData, setComparisonData] = useState<CompareStrategiesResponse | null>(null);
+  const [backtestData, setBacktestData] = useState<BacktestResponse | null>(null);
+  const [backtestWindowDays, setBacktestWindowDays] = useState<number>(14);
+  const [loadingBacktest, setLoadingBacktest] = useState(false);
   const [trackingData, setTrackingData] = useState<TrackingResponse | null>(null);
   const [mlopsData, setMlopsData] = useState<MlopsResponse | null>(null);
   const [govData, setGovData] = useState<GovernanceResponse | null>(null);
@@ -122,6 +132,24 @@ export default function App() {
     };
   }, [config]);
 
+  useEffect(() => {
+    if (activeTab !== "backtest") return;
+    const controller = new AbortController();
+    setLoadingBacktest(true);
+    api
+      .backtest({ ...config, window_days: backtestWindowDays }, controller.signal)
+      .then((res) => {
+        setBacktestData(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setErrorMsg(err instanceof Error ? err.message : "Rolling backtest failed");
+      })
+      .finally(() => setLoadingBacktest(false));
+
+    return () => controller.abort();
+  }, [activeTab, config, backtestWindowDays]);
+
   const handleRefreshMock = async () => {
     setRefreshingData(true);
     setErrorMsg(null);
@@ -147,7 +175,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+      <header className="relative z-20 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
             <button
@@ -283,6 +311,14 @@ export default function App() {
             <OverviewTab data={optData} comparison={comparisonData} config={config} />
           ) : null}
           {activeTab === "spot" && optData ? <SpotRiskTab data={optData} /> : null}
+          {activeTab === "backtest" ? (
+            <BacktestTab
+              data={backtestData}
+              loading={loadingBacktest}
+              windowDays={backtestWindowDays}
+              onChangeWindowDays={setBacktestWindowDays}
+            />
+          ) : null}
           {activeTab === "tracking" ? <TrackingTab data={trackingData} /> : null}
           {activeTab === "mlops" ? (
             <MlopsTab

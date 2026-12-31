@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: cloud-cost-optimizer
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: AWS_DEFAULT_REGION
+        value: us-east-1

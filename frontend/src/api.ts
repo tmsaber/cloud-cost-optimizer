@@ -1,4 +1,5 @@
 import type {
+  BacktestResponse,
   CompareStrategiesResponse,
   GovernanceResponse,
   MlopsResponse,
@@ -36,6 +37,15 @@ export const api = {
     }),
   compareStrategies: (payload: OptimizeRequest, signal?: AbortSignal) =>
     requestJson<CompareStrategiesResponse>("/api/compare-strategies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  backtest: (
+    payload: OptimizeRequest & { window_days: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<BacktestResponse>("/api/backtest", {
       method: "POST",
       body: JSON.stringify(payload),
       signal,

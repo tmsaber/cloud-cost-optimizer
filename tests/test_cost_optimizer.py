@@ -230,3 +230,71 @@ def test_select_best_spot_target_rejects_region_mismatch():
     })
     with pytest.raises(ValueError, match="No Spot pricing rows match region 'eu-central-1'"):
         select_best_spot_target(spot_df, region="eu-central-1")
+
+
+def test_savings_plan_tier_and_multi_az_spot_diversification():
+    from src.cost_optimizer import select_diversified_spot_targets
+
+    idx = pd.date_range("2026-09-15", periods=24, freq="h", tz="UTC")
+    pt = pd.Series([60.0] * 24, index=idx)
+    ci = pd.DataFrame({"cpu_lower": [50.0] * 24, "cpu_upper": [70.0] * 24}, index=idx)
+
+    cfg_base = OptimizerConfig(
+        on_demand_price_per_hour=0.20,
+        current_fleet_size=4,
+        target_utilization_pct=70.0,
+        max_spot_fraction=0.5,
+        reserved_instances=0,
+    )
+    cfg_sp = OptimizerConfig(
+        on_demand_price_per_hour=0.20,
+        current_fleet_size=4,
+        target_utilization_pct=70.0,
+        max_spot_fraction=0.5,
+        reserved_instances=2,
+        savings_plan_discount_pct=0.30,
+    )
+    sched = build_schedule_from_forecast(pt, ci, last_spot_price=0.08, config=cfg_base)
+    p_base = price_schedule(sched, cfg_base)
+    p_sp = price_schedule(sched, cfg_sp)
+    assert float(p_base["reserved_cost"].sum()) == 0.0
+    assert float(p_sp["reserved_cost"].sum()) > 0.0
+    assert float(p_sp["optimized_total_cost"].sum()) < float(p_base["optimized_total_cost"].sum())
+    assert float(p_sp["naive_all_on_demand_cost"].sum()) == pytest.approx(
+        float(p_base["naive_all_on_demand_cost"].sum())
+    )
+
+    spot_df = pd.DataFrame({
+        "timestamp": list(idx) + list(idx),
+        "instance_type": ["c5.xlarge"] * 48,
+        "availability_zone": ["us-east-1a"] * 24 + ["us-east-1b"] * 24,
+        "spot_price_avg": [0.060] * 24 + [0.070] * 24,
+        "spot_price_max": [0.068] * 24 + [0.090] * 24,
+        "price_source": ["mock_simulated"] * 48,
+    })
+    quote, allocs, _ = select_diversified_spot_targets(
+        spot_df, region="us-east-1", instance_type="c5.xlarge", max_azs=2
+    )
+    assert len(allocs) == 2
+    assert sum(a["share_pct"] for a in allocs) == pytest.approx(100.0, abs=0.2)
+    assert all(a["share_pct"] <= 60.0 for a in allocs)
+    assert "+" in quote.availability_zone
+
+
+def test_run_rolling_backtest_computes_realized_savings_and_sla():
+    from src.cost_optimizer import load_history, load_model_spec, run_rolling_backtest
+
+    csv_path = Path(__file__).resolve().parents[1] / "data" / "processed" / "cloud_metrics_hourly.csv"
+    if not csv_path.exists() or not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Sample CSV or production model missing.")
+
+    hist = load_history(csv_path)
+    spec = load_model_spec(DEFAULT_MODEL_PATH)
+    cfg = OptimizerConfig(current_fleet_size=4, target_utilization_pct=70.0)
+    days_df, smry = run_rolling_backtest(hist, "sarimax", spec, cfg, window_days=5)
+
+    assert smry["days_evaluated"] >= 3
+    assert smry["total_hours"] >= 72
+    assert smry["total_realized_cost"] <= smry["total_all_on_demand_cost"]
+    assert smry["avg_daily_mae"] >= 0.0
+    assert len(days_df) == smry["days_evaluated"]

@@ -20,7 +20,7 @@ interface SpotRiskTabProps {
 }
 
 export function SpotRiskTab({ data }: SpotRiskTabProps) {
-  const { summary, schedule, spot_ranking } = data;
+  const { summary, schedule, spot_ranking, spot_az_allocations = [] } = data;
 
   const spotSeries = useMemo(
     () =>
@@ -140,6 +140,45 @@ export function SpotRiskTab({ data }: SpotRiskTabProps) {
           </ResponsiveContainer>
         </div>
       </section>
+
+      {/* Multi-AZ Diversification Allocation */}
+      {spot_az_allocations.length > 1 ? (
+        <section className="rounded-xl border border-teal-200 bg-teal-50/40 p-5 shadow-sm dark:border-teal-900/50 dark:bg-teal-950/20">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Multi-AZ Spot Diversification Portfolio ({spot_az_allocations.length} AZs)
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Splits Spot burst across lowest risk-adjusted AZ pools (max 60% per AZ) to dampen synchronized Spot spikes.
+              </p>
+            </div>
+            <span className="rounded-md bg-teal-600 px-2.5 py-1 text-xs font-semibold text-white">
+              Diversified Active
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {spot_az_allocations.map((alloc) => (
+              <div
+                key={`${alloc.instance_type}-${alloc.availability_zone}`}
+                className="rounded-lg border border-teal-200 bg-white p-3.5 dark:border-teal-800/60 dark:bg-slate-900"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">
+                    {alloc.instance_type} · {alloc.availability_zone}
+                  </span>
+                  <span className="rounded bg-teal-100 px-2 py-0.5 text-xs font-bold text-teal-800 dark:bg-teal-900/50 dark:text-teal-300">
+                    {alloc.share_pct.toFixed(1)}%
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                  Median ${alloc.spot_median.toFixed(5)} · p95 ${alloc.spot_p95.toFixed(5)} · Risk-adj ${alloc.risk_adjusted_spot_price.toFixed(5)}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Candidate Ranking Chart & Table */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">

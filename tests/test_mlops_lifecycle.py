@@ -126,12 +126,12 @@ def test_retrain_promotes_winning_challenger_logs_mlflow_and_supports_rollback(t
     }
 
     def fake_sar(y_s, ex_s, cfg):
-        # Ties champion -> fails 3% gate
-        return _candidate("sarimax", cv_mae=3.00, test_mae=2.60, naive_cv_mae=5.00, artifact=sar_art)
+        # Non-improving -> fails 3% gate
+        return _candidate("sarimax", cv_mae=4.90, test_mae=4.90, naive_cv_mae=5.00, artifact=sar_art)
 
     def fake_xgb(y_s, cfg):
-        # Beats champion by > 3% on CV and improves holdout
-        return _candidate("xgboost", cv_mae=2.40, test_mae=2.20, naive_cv_mae=5.00, artifact=xgb_art)
+        # Deterministic winning margin (> 3% on CV and better holdout regardless of date seed)
+        return _candidate("xgboost", cv_mae=0.50, test_mae=0.50, naive_cv_mae=5.00, artifact=xgb_art)
 
     cfg = PromotionGateConfig(n_folds=1, sarimax_maxiter=15)
     report = retrain_and_evaluate(
