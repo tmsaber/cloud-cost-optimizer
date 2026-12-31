@@ -38,6 +38,7 @@ def _patch_paths(tmp_path: Path, monkeypatch, with_csv: bool = True) -> TestClie
     monkeypatch.setattr(api_mod, "REGISTRY_DIR", tmp_path / "registry")
     monkeypatch.setattr(api_mod, "MLRUNS_DIR", tmp_path / "mlruns")
     monkeypatch.setattr(api_mod, "NAB_CACHE_DIR", tmp_path / "nab")
+    api_mod._clear_forecast_cache()
     return TestClient(api_mod.app)
 
 

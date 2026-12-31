@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -82,42 +82,47 @@ export default function App() {
   const [loadingOpt, setLoadingOpt] = useState(true);
   const [refreshingData, setRefreshingData] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const secondaryLoadedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
 
   const loadSecondary = useCallback(async () => {
-    const [opts, trk, ml, gov] = await Promise.all([
-      api.getOptions(),
-      api.getTracking(),
-      api.getMlops(),
-      api.getGovernance(),
-    ]);
+    const opts = await api.getOptions();
     setOptions(opts);
+    const trk = await api.getTracking();
     setTrackingData(trk);
-    setMlopsData(ml);
+    const gov = await api.getGovernance();
     setGovData(gov);
+    const ml = await api.getMlops();
+    setMlopsData(ml);
+    secondaryLoadedRef.current = true;
   }, []);
 
   useEffect(() => {
-    loadSecondary().catch((err) => {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to initialize platform telemetry");
-    });
-  }, [loadSecondary]);
+    api
+      .getOptions()
+      .then((opts) => setOptions(opts))
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to load platform options");
+      });
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setLoadingOpt(true);
-      Promise.all([
-        api.optimize(config, controller.signal),
-        api.compareStrategies(config, controller.signal),
-      ])
-        .then(([optRes, cmpRes]) => {
+      api
+        .optimize(config, controller.signal)
+        .then(async (optRes) => {
           setOptData(optRes);
-          setComparisonData(cmpRes);
           setErrorMsg(null);
+          const cmpRes = await api.compareStrategies(config, controller.signal);
+          setComparisonData(cmpRes);
+          if (!secondaryLoadedRef.current) {
+            await loadSecondary();
+          }
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
@@ -130,7 +135,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [config]);
+  }, [config, loadSecondary]);
 
   useEffect(() => {
     if (activeTab !== "backtest") return;

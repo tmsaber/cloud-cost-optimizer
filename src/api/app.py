@@ -11,6 +11,8 @@ Run locally:
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import asynccontextmanager
+import gc
 import logging
 import pathlib
 import sys
@@ -56,10 +58,6 @@ from src.ingest_aws_data import (  # noqa: E402
     run_ingestion,
 )
 from src.mlops.drift import evaluate_drift  # noqa: E402
-from src.mlops.lifecycle import (  # noqa: E402
-    PromotionGateConfig,
-    retrain_and_evaluate,
-)
 from src.mlops.registry import (  # noqa: E402
     DEFAULT_REGISTRY_DIR,
     init_registry,
@@ -68,7 +66,6 @@ from src.mlops.registry import (  # noqa: E402
     load_manifest as load_registry_manifest,
     rollback_champion,
 )
-from src.mlops.tracking import DEFAULT_MLRUNS_DIR, list_tracked_runs  # noqa: E402
 from src.models.spot_forecaster import SpotForecastResult, forecast_spot_prices  # noqa: E402
 from src.pricing.aws_pricing import (  # noqa: E402
     resolve_on_demand_price,
@@ -84,7 +81,7 @@ DEFAULT_PROVENANCE_PATH = REPO_ROOT / "data" / "processed" / "ingestion_metadata
 DEFAULT_MODEL_PATH = _DEFAULT_MODEL_PATH
 PREDICTIONS_DIR = REPO_ROOT / "data" / "predictions"
 REGISTRY_DIR = DEFAULT_REGISTRY_DIR
-MLRUNS_DIR = DEFAULT_MLRUNS_DIR
+MLRUNS_DIR = REPO_ROOT / "mlruns"
 FRONTEND_DIST_DIR = REPO_ROOT / "frontend" / "dist"
 NAB_CACHE_DIR = NAB_RAW_DIR
 
@@ -159,10 +156,23 @@ def _ensure_history_and_champion() -> tuple[pd.DataFrame, Any, Any]:
     return history, champ_entry, champ_artifact
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Pre-warm the default forecast once on server boot and reclaim transient Kalman buffers
+    if DEFAULT_CSV_PATH.exists() and DEFAULT_MODEL_PATH.exists():
+        try:
+            _prepare_optimization_context(OptimizeRequest())
+            gc.collect()
+        except Exception as exc:
+            log.warning("Startup forecast warm-up skipped: %s", exc)
+    yield
+
+
 app = FastAPI(
     title="Cloud Cost Optimizer API",
     version="1.0.0",
     description="Simulation-safe FinOps forecasting, Spot risk optimization, and MLOps lifecycle API.",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -336,8 +346,8 @@ def _load_workload_data(
 _FORECAST_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _BACKTEST_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
-_MAX_FORECAST_CACHE = 8
-_MAX_BACKTEST_CACHE = 6
+_MAX_FORECAST_CACHE = 4
+_MAX_BACKTEST_CACHE = 2
 
 
 def _file_mtime_ns(path: pathlib.Path) -> int:
@@ -492,9 +502,19 @@ def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
                 resolved_od_price = od_q.price_per_hour
                 resolved_od_source = od_q.source
 
+            tail_hist = history.iloc[-min(len(history), 48) :]
+            observed_tail = [
+                {
+                    "timestamp": ts.isoformat(),
+                    "cpu_avg": round(float(row["cpu_avg"]), 2),
+                    "cpu_max": round(float(row["cpu_max"]), 2),
+                    "spot_price_avg": round(float(row["spot_price_avg"]), 5),
+                }
+                for ts, row in tail_hist.iterrows()
+            ]
+            burst_headroom = estimate_burst_headroom_pct(history)
+
             base = {
-                "history": history,
-                "spot_df": spot_df,
                 "champ_entry": champ_entry,
                 "champ_artifact": champ_artifact,
                 "freshness": freshness_dict,
@@ -514,11 +534,14 @@ def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
                 "spot_fc_result": spot_fc_result,
                 "ranking_rows": ranking_rows,
                 "az_allocations": az_allocations,
-                "burst_headroom_pct": estimate_burst_headroom_pct(history),
+                "burst_headroom_pct": burst_headroom,
+                "observed_tail": observed_tail,
             }
             _FORECAST_CACHE[cache_key] = base
             if len(_FORECAST_CACHE) > _MAX_FORECAST_CACHE:
                 _FORECAST_CACHE.popitem(last=False)
+            del history, spot_df
+            gc.collect()
 
     config = OptimizerConfig(
         instance_type=req.instance_type,
@@ -588,7 +611,6 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
     champ_entry = ctx["champ_entry"]
     champ_artifact = ctx["champ_artifact"]
     spot_fc_result: SpotForecastResult | None = ctx["spot_fc_result"]
-    history: pd.DataFrame = ctx["history"]
 
     priced, summary = _run_strategy(ctx, config)
     summary["burst_headroom_pct"] = round(float(config.burst_headroom_pct), 2)
@@ -611,16 +633,7 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
         summary["spot_cv_mae_baseline"] = spot_fc_result.cv_mae_baseline
         summary["spot_cv_p95_coverage"] = spot_fc_result.cv_p95_coverage
 
-    tail_hist = history.iloc[-min(len(history), 48) :]
-    observed_tail = [
-        {
-            "timestamp": ts.isoformat(),
-            "cpu_avg": round(float(row["cpu_avg"]), 2),
-            "cpu_max": round(float(row["cpu_max"]), 2),
-            "spot_price_avg": round(float(row["spot_price_avg"]), 5),
-        }
-        for ts, row in tail_hist.iterrows()
-    ]
+    observed_tail = ctx["observed_tail"]
 
     schedule_rows = []
     for ts, row in priced.iterrows():
@@ -682,15 +695,17 @@ def post_backtest(req: BacktestRequest) -> dict[str, Any]:
         if cached_bt is not None:
             _BACKTEST_CACHE.move_to_end(bt_key)
             return cached_bt
+        history, spot_df, _, _, _, _ = _load_workload_data(req.workload, req.region)
         daily_df, bt_summary = run_rolling_backtest(
-            ctx["history"],
+            history,
             model_type=ctx["champ_entry"].model_type,
             artifact=ctx["champ_artifact"],
             config=ctx["config"],
-            spot_targets_df=ctx["spot_df"],
+            spot_targets_df=spot_df,
             metrics=ctx["champ_entry"].metrics,
             window_days=req.window_days,
         )
+        del history, spot_df
         res = {
             "workload": req.workload,
             "instance_type": ctx["selected_itype"] or ctx["config"].instance_type,
@@ -702,6 +717,7 @@ def post_backtest(req: BacktestRequest) -> dict[str, Any]:
         _BACKTEST_CACHE[bt_key] = res
         if len(_BACKTEST_CACHE) > _MAX_BACKTEST_CACHE:
             _BACKTEST_CACHE.popitem(last=False)
+        gc.collect()
         return res
 
 
@@ -930,6 +946,8 @@ def get_mlops() -> dict[str, Any]:
     ml_runs: list[dict[str, Any]] = []
     if MLRUNS_DIR.exists():
         try:
+            from src.mlops.tracking import list_tracked_runs
+
             for r in list_tracked_runs(tracking_dir=MLRUNS_DIR, max_results=20):
                 ml_runs.append(
                     {
@@ -957,6 +975,8 @@ def get_mlops() -> dict[str, Any]:
 
 @app.post("/api/mlops/retrain")
 def post_mlops_retrain(req: RetrainRequest) -> dict[str, Any]:
+    from src.mlops.lifecycle import PromotionGateConfig, retrain_and_evaluate
+
     history, _, _ = _ensure_history_and_champion()
     raw_df = history.reset_index()
     cfg = PromotionGateConfig(n_folds=req.n_folds, sarimax_maxiter=req.sarimax_maxiter)
