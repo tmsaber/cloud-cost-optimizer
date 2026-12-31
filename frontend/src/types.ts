@@ -1,6 +1,7 @@
 export type BaselineMode = "lower" | "point";
 
 export interface OptimizeRequest {
+  workload: string;
   region: string;
   instance_type: string;
   manual_on_demand_price: number | null;
@@ -16,10 +17,19 @@ export interface OptimizeRequest {
   spot_risk_weight: number;
 }
 
+export interface WorkloadOption {
+  id: string;
+  label: string;
+  kind: string;
+  description: string;
+  cached: boolean;
+}
+
 export interface OptionsResponse {
   regions: string[];
   instance_types: string[];
   on_demand_catalog: Record<string, Record<string, number>>;
+  workloads: WorkloadOption[];
 }
 
 export interface FreshnessInfo {
@@ -27,6 +37,7 @@ export interface FreshnessInfo {
   age_hours: number | null;
   last_timestamp: string | null;
   message: string;
+  replay_mode?: boolean;
 }
 
 export interface OptimizeSummary {
@@ -52,6 +63,8 @@ export interface OptimizeSummary {
   burst_headroom_pct: number;
   champion_version: string;
   champion_model_type: string;
+  workload?: string;
+  replay_mode?: boolean;
   cutoff_price_threshold: number;
   model_spec_label: string;
   spot_cv_mae_model: number | null;
@@ -111,6 +124,31 @@ export interface OptimizeResponse {
   observed_tail: ObservedPoint[];
   schedule: SchedulePoint[];
   spot_ranking: SpotCandidate[];
+}
+
+export interface StrategyComparisonRow {
+  name: string;
+  description: string;
+  baseline_mode: BaselineMode;
+  target_utilization_pct: number;
+  max_spot_pct: number;
+  naive_cost: number;
+  optimized_cost: number;
+  total_savings: number;
+  savings_pct: number;
+  p95_spike_total_cost: number;
+  risk_adjusted_savings: number;
+  spot_exposure_pct: number;
+  avg_on_demand_instances: number;
+  avg_spot_instances: number;
+  economic_cutoff_hours: number;
+}
+
+export interface CompareStrategiesResponse {
+  workload: string;
+  selected_instance_type: string;
+  selected_availability_zone: string;
+  strategies: StrategyComparisonRow[];
 }
 
 export interface TrackingRun {

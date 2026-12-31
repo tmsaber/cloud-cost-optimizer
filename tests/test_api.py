@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -36,6 +37,7 @@ def _patch_paths(tmp_path: Path, monkeypatch, with_csv: bool = True) -> TestClie
     monkeypatch.setattr(api_mod, "DEFAULT_PROVENANCE_PATH", prov_copy)
     monkeypatch.setattr(api_mod, "REGISTRY_DIR", tmp_path / "registry")
     monkeypatch.setattr(api_mod, "MLRUNS_DIR", tmp_path / "mlruns")
+    monkeypatch.setattr(api_mod, "NAB_CACHE_DIR", tmp_path / "nab")
     return TestClient(api_mod.app)
 
 
@@ -135,3 +137,45 @@ def test_api_tracking_mlops_and_rollback_safety(tmp_path, monkeypatch):
         root = client.get("/")
         assert root.status_code == 200
         assert "Cloud Cost Optimizer" in root.text
+
+
+def test_api_compare_strategies_and_nab_replay(tmp_path, monkeypatch):
+    if not CSV_PATH.exists() or not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Sample CSV or production model missing.")
+
+    client = _patch_paths(tmp_path, monkeypatch)
+
+    # 1. Options exposes workload list
+    opts = client.get("/api/options").json()
+    workload_ids = [w["id"] for w in opts["workloads"]]
+    assert "mock" in workload_ids
+    assert "nab:ec2_5f5533" in workload_ids
+
+    # 2. Side-by-side strategy comparison returns all 4 profiles
+    cmp_res = client.post("/api/compare-strategies", json={"region": "us-east-1", "instance_type": "c5.xlarge"})
+    assert cmp_res.status_code == 200
+    cmp_json = cmp_res.json()
+    names = [s["name"] for s in cmp_json["strategies"]]
+    assert names == ["Current Custom", "Balanced FinOps", "Max Savings", "High Reliability"]
+    by_name = {s["name"]: s for s in cmp_json["strategies"]}
+    assert by_name["Max Savings"]["max_spot_pct"] >= by_name["High Reliability"]["max_spot_pct"]
+
+    # 3. Seed offline NAB raw CSV and verify historical replay provenance
+    nab_dir = tmp_path / "nab"
+    nab_dir.mkdir(parents=True, exist_ok=True)
+    ts_5m = pd.date_range("2014-02-14", periods=200 * 12, freq="5min", tz="UTC")
+    vals = 45.0 + 18.0 * np.sin(2.0 * np.pi * (ts_5m.hour.to_numpy()) / 24.0)
+    pd.DataFrame({"timestamp": ts_5m.strftime("%Y-%m-%d %H:%M:%S"), "value": vals}).to_csv(
+        nab_dir / "ec2_5f5533.csv", index=False
+    )
+
+    rep = client.post(
+        "/api/optimize",
+        json={"workload": "nab:ec2_5f5533", "region": "eu-west-1", "instance_type": "c5.xlarge"},
+    )
+    assert rep.status_code == 200
+    r_json = rep.json()
+    assert r_json["summary"]["replay_mode"] is True
+    assert r_json["summary"]["cpu_source"] == "nab_historical"
+    assert r_json["freshness"]["replay_mode"] is True
+    assert len(r_json["schedule"]) == 24

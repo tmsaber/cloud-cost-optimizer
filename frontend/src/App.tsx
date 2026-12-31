@@ -20,6 +20,7 @@ import { SidebarControls } from "./components/SidebarControls";
 import { SpotRiskTab } from "./components/SpotRiskTab";
 import { TrackingTab } from "./components/TrackingTab";
 import type {
+  CompareStrategiesResponse,
   GovernanceResponse,
   MlopsResponse,
   OptimizeRequest,
@@ -31,6 +32,7 @@ import type {
 type TabId = "overview" | "spot" | "tracking" | "mlops" | "governance";
 
 const DEFAULT_CONFIG: OptimizeRequest = {
+  workload: "mock",
   region: "us-east-1",
   instance_type: "c5.xlarge",
   manual_on_demand_price: null,
@@ -62,6 +64,7 @@ export default function App() {
   const [config, setConfig] = useState<OptimizeRequest>(DEFAULT_CONFIG);
   const [options, setOptions] = useState<OptionsResponse | null>(null);
   const [optData, setOptData] = useState<OptimizeResponse | null>(null);
+  const [comparisonData, setComparisonData] = useState<CompareStrategiesResponse | null>(null);
   const [trackingData, setTrackingData] = useState<TrackingResponse | null>(null);
   const [mlopsData, setMlopsData] = useState<MlopsResponse | null>(null);
   const [govData, setGovData] = useState<GovernanceResponse | null>(null);
@@ -97,10 +100,13 @@ export default function App() {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setLoadingOpt(true);
-      api
-        .optimize(config, controller.signal)
-        .then((res) => {
-          setOptData(res);
+      Promise.all([
+        api.optimize(config, controller.signal),
+        api.compareStrategies(config, controller.signal),
+      ])
+        .then(([optRes, cmpRes]) => {
+          setOptData(optRes);
+          setComparisonData(cmpRes);
           setErrorMsg(null);
         })
         .catch((err) => {
@@ -121,8 +127,13 @@ export default function App() {
     setErrorMsg(null);
     try {
       await api.refreshMockData(30);
-      const [opt] = await Promise.all([api.optimize(config), loadSecondary()]);
+      const [opt, cmp] = await Promise.all([
+        api.optimize(config),
+        api.compareStrategies(config),
+        loadSecondary(),
+      ]);
       setOptData(opt);
+      setComparisonData(cmp);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to refresh simulation data");
     } finally {
@@ -161,18 +172,24 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-950 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
               <AlertTriangle className="h-3.5 w-3.5" />
-              Simulated Mode · No Live AWS
+              {summary?.replay_mode ? "Real NAB AWS Replay + Sim Spot" : "Simulated Mode · No Live AWS"}
             </span>
 
             {freshness ? (
               <span
                 className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold ${
-                  freshness.is_fresh
+                  freshness.replay_mode
+                    ? "border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
+                    : freshness.is_fresh
                     ? "border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-300"
                     : "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300"
                 }`}
               >
-                {freshness.is_fresh ? `Fresh (${freshness.age_hours ?? 0}h)` : `Stale (${freshness.age_hours ?? "?"}h)`}
+                {freshness.replay_mode
+                  ? "Historical AWS Replay"
+                  : freshness.is_fresh
+                  ? `Fresh (${freshness.age_hours ?? 0}h)`
+                  : `Stale (${freshness.age_hours ?? "?"}h)`}
               </span>
             ) : null}
 
@@ -262,7 +279,9 @@ export default function App() {
           </nav>
 
           {/* Active View */}
-          {activeTab === "overview" && optData ? <OverviewTab data={optData} config={config} /> : null}
+          {activeTab === "overview" && optData ? (
+            <OverviewTab data={optData} comparison={comparisonData} config={config} />
+          ) : null}
           {activeTab === "spot" && optData ? <SpotRiskTab data={optData} /> : null}
           {activeTab === "tracking" ? <TrackingTab data={trackingData} /> : null}
           {activeTab === "mlops" ? (
