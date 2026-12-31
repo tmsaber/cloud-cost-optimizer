@@ -10,11 +10,14 @@ export interface OptimizeRequest {
   baseline_mode: BaselineMode;
   min_instances: number;
   max_instances: number | null;
+  reserved_instances: number;
+  savings_plan_discount_pct: number;
   max_spot_fraction: number;
   min_spot_discount_pct: number;
   hysteresis_cpu_pct: number;
   burst_headroom_enabled: boolean;
   spot_risk_weight: number;
+  spot_az_count: number;
 }
 
 export interface WorkloadOption {
@@ -44,9 +47,11 @@ export interface OptimizeSummary {
   horizon_hours: number;
   naive_all_on_demand_cost: number;
   optimized_cost: number;
+  total_reserved_cost?: number;
   total_savings: number;
   savings_pct: number;
   avg_on_demand_instances: number;
+  avg_reserved_instances?: number;
   avg_spot_instances: number;
   spot_exposure_pct: number;
   p95_spike_total_cost: number;
@@ -86,6 +91,8 @@ export interface SchedulePoint {
   cpu_upper: number;
   cpu_with_burst: number;
   on_demand_count: number;
+  reserved_covered_count?: number;
+  on_demand_flex_count?: number;
   spot_count: number;
   total_instances: number;
   instance_type: string;
@@ -94,6 +101,7 @@ export interface SchedulePoint {
   spot_price_p95: number;
   spot_price_risk_adjusted: number;
   on_demand_price_per_hour: number;
+  reserved_cost?: number;
   on_demand_cost: number;
   spot_cost: number;
   optimized_total_cost: number;
@@ -118,12 +126,63 @@ export interface SpotCandidate {
   on_demand_source: string;
 }
 
+export interface SpotAzAllocation {
+  instance_type: string;
+  availability_zone: string;
+  weight: number;
+  share_pct: number;
+  spot_median: number;
+  spot_p95: number;
+  risk_adjusted_spot_price: number;
+}
+
 export interface OptimizeResponse {
   summary: OptimizeSummary;
   freshness: FreshnessInfo;
   observed_tail: ObservedPoint[];
   schedule: SchedulePoint[];
   spot_ranking: SpotCandidate[];
+  spot_az_allocations?: SpotAzAllocation[];
+}
+
+export interface BacktestDayRow {
+  day_index: number;
+  date: string;
+  hours: number;
+  all_on_demand_cost: number;
+  planned_optimized_cost: number;
+  realized_optimized_cost: number;
+  p95_spike_cost: number;
+  realized_savings: number;
+  realized_savings_pct: number;
+  avg_instances: number;
+  spot_exposure_pct: number;
+  cutoff_hours: number;
+  sla_breach_hours: number;
+  saturation_hours: number;
+  cpu_mae: number;
+}
+
+export interface BacktestResponse {
+  workload: string;
+  instance_type: string;
+  availability_zone: string;
+  window_days: number;
+  summary: {
+    days_evaluated: number;
+    total_hours: number;
+    total_all_on_demand_cost: number;
+    total_planned_cost: number;
+    total_realized_cost: number;
+    total_realized_savings: number;
+    realized_savings_pct: number;
+    total_p95_risk_cost: number;
+    total_cutoff_hours: number;
+    total_sla_breach_hours: number;
+    total_saturation_hours: number;
+    avg_daily_mae: number;
+  };
+  days: BacktestDayRow[];
 }
 
 export interface StrategyComparisonRow {

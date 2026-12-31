@@ -10,9 +10,11 @@ Run locally:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import pathlib
 import sys
+import threading
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
@@ -35,7 +37,9 @@ from src.cost_optimizer import (  # noqa: E402
     load_history,
     load_spot_targets,
     price_schedule,
+    run_rolling_backtest,
     select_best_spot_target,
+    select_diversified_spot_targets,
     summarize_savings,
 )
 from src.data.contract import CONTRACT, check_freshness, validate_contract  # noqa: E402
@@ -95,11 +99,18 @@ class OptimizeRequest(BaseModel):
     baseline_mode: Literal["lower", "point"] = "lower"
     min_instances: int = Field(default=1, ge=1, le=500)
     max_instances: int | None = Field(default=12, ge=1, le=1000)
+    reserved_instances: int = Field(default=0, ge=0, le=500)
+    savings_plan_discount_pct: float = Field(default=0.30, ge=0.0, lt=1.0)
     max_spot_fraction: float = Field(default=0.65, ge=0.0, le=1.0)
     min_spot_discount_pct: float = Field(default=0.05, ge=0.0, le=0.9)
     hysteresis_cpu_pct: float = Field(default=3.0, ge=0.0, le=25.0)
     burst_headroom_enabled: bool = True
     spot_risk_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    spot_az_count: int = Field(default=1, ge=1, le=3)
+
+
+class BacktestRequest(OptimizeRequest):
+    window_days: int = Field(default=14, ge=3, le=30)
 
 
 class RetrainRequest(BaseModel):
@@ -322,6 +333,26 @@ def _load_workload_data(
     raise HTTPException(status_code=400, detail=f"Unsupported workload selector {workload!r}.")
 
 
+_FORECAST_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_BACKTEST_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_MAX_FORECAST_CACHE = 8
+_MAX_BACKTEST_CACHE = 6
+
+
+def _file_mtime_ns(path: pathlib.Path) -> int:
+    try:
+        return path.stat().st_mtime_ns if path.exists() else 0
+    except OSError:
+        return 0
+
+
+def _clear_forecast_cache() -> None:
+    with _CACHE_LOCK:
+        _FORECAST_CACHE.clear()
+        _BACKTEST_CACHE.clear()
+
+
 def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
     if req.max_instances is not None and req.max_instances < req.min_instances:
         raise HTTPException(
@@ -336,16 +367,6 @@ def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
     init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
     champ_entry, champ_artifact = load_champion_model(REGISTRY_DIR)
 
-    history, spot_df, cpu_source, spot_source, freshness_dict, is_replay = _load_workload_data(
-        req.workload, req.region
-    )
-
-    od_source = (
-        SourceKind.MANUAL_OVERRIDE
-        if req.manual_on_demand_price is not None
-        else resolve_on_demand_price(req.instance_type, region=req.region).source
-    )
-
     exog_cols = (
         list(champ_artifact.get("exog_columns", []))
         if isinstance(champ_artifact, dict)
@@ -353,116 +374,180 @@ def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
     )
     allow_legacy_spot = "spot_price_avg" in exog_cols
 
+    cache_key = (
+        str(DEFAULT_CSV_PATH),
+        _file_mtime_ns(DEFAULT_CSV_PATH),
+        _file_mtime_ns(DEFAULT_SPOT_PATH),
+        str(NAB_CACHE_DIR),
+        req.workload,
+        req.region,
+        req.instance_type,
+        champ_entry.version_id,
+        round(float(req.spot_risk_weight), 4),
+        int(req.spot_az_count),
+        req.manual_on_demand_price,
+    )
+    with _CACHE_LOCK:
+        cached = _FORECAST_CACHE.get(cache_key)
+        if cached is not None:
+            _FORECAST_CACHE.move_to_end(cache_key)
+            base = cached
+        else:
+            history, spot_df, cpu_source, spot_source, freshness_dict, is_replay = _load_workload_data(
+                req.workload, req.region
+            )
+            point_forecast, conf_int = forecast_with_champion(
+                history,
+                model_type=champ_entry.model_type,
+                artifact=champ_artifact,
+                horizon=24,
+                metrics=champ_entry.metrics,
+                allow_persisted_spot=allow_legacy_spot,
+            )
+
+            spot_fc_result: SpotForecastResult | None = None
+            selected_itype = None
+            selected_az = None
+            spot_p95 = None
+            spot_risk_adj = None
+            resolved_od_price = req.manual_on_demand_price
+            resolved_od_source = (
+                SourceKind.MANUAL_OVERRIDE
+                if req.manual_on_demand_price is not None
+                else resolve_on_demand_price(req.instance_type, region=req.region).source
+            )
+            resolved_spot_source = spot_source
+            ranking_rows: list[dict[str, Any]] = []
+            az_allocations: list[dict[str, Any]] = []
+
+            if spot_df is not None and not spot_df.empty:
+                manual_od = req.manual_on_demand_price
+                try:
+                    if req.spot_az_count > 1:
+                        best_t, az_allocations, _ = select_diversified_spot_targets(
+                            spot_df,
+                            region=req.region,
+                            instance_type=req.instance_type,
+                            max_azs=req.spot_az_count,
+                            risk_weight=req.spot_risk_weight,
+                            manual_on_demand_override=manual_od,
+                        )
+                    else:
+                        best_t, _ = select_best_spot_target(
+                            spot_df,
+                            region=req.region,
+                            instance_types=[req.instance_type] if req.instance_type else None,
+                            risk_weight=req.spot_risk_weight,
+                            manual_on_demand_override=manual_od,
+                        )
+                        az_allocations = [
+                            {
+                                "instance_type": best_t.instance_type,
+                                "availability_zone": best_t.availability_zone,
+                                "weight": 1.0,
+                                "share_pct": 100.0,
+                                "spot_median": best_t.spot_median,
+                                "spot_p95": best_t.spot_p95,
+                                "risk_adjusted_spot_price": best_t.risk_adjusted_spot_price,
+                            }
+                        ]
+                    last_spot = best_t.spot_median
+                    spot_p95 = best_t.spot_p95
+                    spot_risk_adj = best_t.risk_adjusted_spot_price
+                    selected_itype = best_t.instance_type
+                    selected_az = best_t.availability_zone
+                    resolved_od_price = best_t.on_demand_price
+                    resolved_od_source = best_t.on_demand_source
+                    resolved_spot_source = best_t.spot_source
+
+                    primary_az = az_allocations[0]["availability_zone"]
+                    target_hist = spot_df[
+                        (spot_df["instance_type"] == best_t.instance_type)
+                        & (spot_df["availability_zone"] == primary_az)
+                    ]
+                    spot_fc_result = forecast_spot_prices(target_hist, horizon=24)
+                except ValueError:
+                    last_spot = float(history["spot_price_avg"].iloc[-min(len(history), 168) :].median())
+                    spot_fc_result = forecast_spot_prices(history, horizon=24)
+
+                try:
+                    _, ranking_df = select_best_spot_target(
+                        spot_df,
+                        region=req.region,
+                        risk_weight=req.spot_risk_weight,
+                        manual_on_demand_override=manual_od,
+                    )
+                    ranking_rows = ranking_df.to_dict(orient="records")
+                except ValueError:
+                    ranking_rows = []
+            else:
+                tail = history.iloc[-min(len(history), 168) :]
+                last_spot = float(tail["spot_price_avg"].median())
+                if "spot_price_max" in tail.columns:
+                    spot_p95 = float(tail["spot_price_max"].quantile(0.95))
+                spot_fc_result = forecast_spot_prices(history, horizon=24)
+
+            if resolved_od_price is None:
+                od_q = resolve_on_demand_price(req.instance_type, region=req.region)
+                resolved_od_price = od_q.price_per_hour
+                resolved_od_source = od_q.source
+
+            base = {
+                "history": history,
+                "spot_df": spot_df,
+                "champ_entry": champ_entry,
+                "champ_artifact": champ_artifact,
+                "freshness": freshness_dict,
+                "is_replay": is_replay,
+                "cpu_source": cpu_source,
+                "resolved_spot_source": resolved_spot_source,
+                "resolved_od_price": resolved_od_price,
+                "resolved_od_source": resolved_od_source,
+                "allow_legacy_spot": allow_legacy_spot,
+                "point_forecast": point_forecast,
+                "conf_int": conf_int,
+                "last_spot": last_spot,
+                "spot_p95": spot_p95,
+                "spot_risk_adj": spot_risk_adj,
+                "selected_itype": selected_itype,
+                "selected_az": selected_az,
+                "spot_fc_result": spot_fc_result,
+                "ranking_rows": ranking_rows,
+                "az_allocations": az_allocations,
+                "burst_headroom_pct": estimate_burst_headroom_pct(history),
+            }
+            _FORECAST_CACHE[cache_key] = base
+            if len(_FORECAST_CACHE) > _MAX_FORECAST_CACHE:
+                _FORECAST_CACHE.popitem(last=False)
+
     config = OptimizerConfig(
         instance_type=req.instance_type,
         region=req.region,
-        on_demand_price_per_hour=req.manual_on_demand_price,
-        on_demand_source=od_source,
+        on_demand_price_per_hour=base["resolved_od_price"],
+        on_demand_source=base["resolved_od_source"],
         current_fleet_size=req.current_fleet_size,
         target_utilization_pct=req.target_utilization_pct,
         forecast_horizon_hours=24,
         baseline_mode=req.baseline_mode,
-        allow_persisted_spot_exog=allow_legacy_spot,
+        allow_persisted_spot_exog=base["allow_legacy_spot"],
         min_instances=req.min_instances,
         max_instances=req.max_instances,
+        reserved_instances=req.reserved_instances,
+        savings_plan_discount_pct=req.savings_plan_discount_pct,
         max_spot_fraction=req.max_spot_fraction,
         min_spot_discount_pct=req.min_spot_discount_pct,
         hysteresis_cpu_pct=req.hysteresis_cpu_pct,
         burst_headroom_enabled=req.burst_headroom_enabled,
+        burst_headroom_pct=base["burst_headroom_pct"] if req.burst_headroom_enabled else 0.0,
         spot_risk_weight=req.spot_risk_weight,
-        cpu_source=cpu_source,
-        spot_source=spot_source,
+        spot_az_count=req.spot_az_count,
+        cpu_source=base["cpu_source"],
+        spot_source=base["resolved_spot_source"],
     )
-    if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
-        config.burst_headroom_pct = estimate_burst_headroom_pct(history)
-
-    point_forecast, conf_int = forecast_with_champion(
-        history,
-        model_type=champ_entry.model_type,
-        artifact=champ_artifact,
-        horizon=config.forecast_horizon_hours,
-        metrics=champ_entry.metrics,
-        allow_persisted_spot=config.allow_persisted_spot_exog,
-    )
-
-    spot_fc_result: SpotForecastResult | None = None
-    selected_itype = None
-    selected_az = None
-    spot_p95 = None
-    spot_risk_adj = None
-    ranking_rows: list[dict[str, Any]] = []
-
-    if spot_df is not None and not spot_df.empty:
-        manual_od = (
-            config.on_demand_price_per_hour
-            if config.on_demand_source == SourceKind.MANUAL_OVERRIDE
-            else None
-        )
-        try:
-            best_t, _ = select_best_spot_target(
-                spot_df,
-                region=config.region,
-                instance_types=[config.instance_type] if config.instance_type else None,
-                risk_weight=config.spot_risk_weight,
-                manual_on_demand_override=manual_od,
-            )
-            last_spot = best_t.spot_median
-            spot_p95 = best_t.spot_p95
-            spot_risk_adj = best_t.risk_adjusted_spot_price
-            selected_itype = best_t.instance_type
-            selected_az = best_t.availability_zone
-            config.on_demand_price_per_hour = best_t.on_demand_price
-            config.on_demand_source = best_t.on_demand_source
-            config.spot_source = best_t.spot_source
-            target_hist = spot_df[
-                (spot_df["instance_type"] == best_t.instance_type)
-                & (spot_df["availability_zone"] == best_t.availability_zone)
-            ]
-            spot_fc_result = forecast_spot_prices(
-                target_hist, horizon=config.forecast_horizon_hours
-            )
-        except ValueError:
-            last_spot = float(history["spot_price_avg"].iloc[-min(len(history), 168) :].median())
-            spot_fc_result = forecast_spot_prices(history, horizon=config.forecast_horizon_hours)
-
-        try:
-            _, ranking_df = select_best_spot_target(
-                spot_df,
-                region=config.region,
-                risk_weight=config.spot_risk_weight,
-                manual_on_demand_override=manual_od,
-            )
-            ranking_rows = ranking_df.to_dict(orient="records")
-        except ValueError:
-            ranking_rows = []
-    else:
-        tail = history.iloc[-min(len(history), 168) :]
-        last_spot = float(tail["spot_price_avg"].median())
-        if "spot_price_max" in tail.columns:
-            spot_p95 = float(tail["spot_price_max"].quantile(0.95))
-        spot_fc_result = forecast_spot_prices(history, horizon=config.forecast_horizon_hours)
-
-    if config.on_demand_price_per_hour is None:
-        od_q = resolve_on_demand_price(config.instance_type, region=config.region)
-        config.on_demand_price_per_hour = od_q.price_per_hour
-        config.on_demand_source = od_q.source
 
     return {
-        "history": history,
-        "champ_entry": champ_entry,
-        "champ_artifact": champ_artifact,
-        "freshness": freshness_dict,
-        "is_replay": is_replay,
+        **base,
         "config": config,
-        "point_forecast": point_forecast,
-        "conf_int": conf_int,
-        "last_spot": last_spot,
-        "spot_p95": spot_p95,
-        "spot_risk_adj": spot_risk_adj,
-        "selected_itype": selected_itype,
-        "selected_az": selected_az,
-        "spot_fc_result": spot_fc_result,
-        "ranking_rows": ranking_rows,
     }
 
 
@@ -550,6 +635,8 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
                     2,
                 ),
                 "on_demand_count": int(row["on_demand_count"]),
+                "reserved_covered_count": int(row["reserved_covered_count"]),
+                "on_demand_flex_count": int(row["on_demand_flex_count"]),
                 "spot_count": int(row["spot_count"]),
                 "total_instances": int(row["total_instances"]),
                 "instance_type": str(row["instance_type"]),
@@ -558,6 +645,7 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
                 "spot_price_p95": round(float(row["spot_price_p95"]), 5),
                 "spot_price_risk_adjusted": round(float(row["spot_price_risk_adjusted"]), 5),
                 "on_demand_price_per_hour": round(float(row["on_demand_price_per_hour"]), 4),
+                "reserved_cost": round(float(row["reserved_cost"]), 4),
                 "on_demand_cost": round(float(row["on_demand_cost"]), 4),
                 "spot_cost": round(float(row["spot_cost"]), 4),
                 "optimized_total_cost": round(float(row["optimized_total_cost"]), 4),
@@ -575,7 +663,46 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
         "observed_tail": observed_tail,
         "schedule": schedule_rows,
         "spot_ranking": ctx["ranking_rows"],
+        "spot_az_allocations": ctx["az_allocations"],
     }
+
+
+@app.post("/api/backtest")
+def post_backtest(req: BacktestRequest) -> dict[str, Any]:
+    """Runs an out-of-sample rolling historical daily backtest over mock or NAB telemetry."""
+    ctx = _prepare_optimization_context(req)
+    bt_key = (
+        str(DEFAULT_CSV_PATH),
+        _file_mtime_ns(DEFAULT_CSV_PATH),
+        ctx["champ_entry"].version_id,
+        req.model_dump_json(),
+    )
+    with _CACHE_LOCK:
+        cached_bt = _BACKTEST_CACHE.get(bt_key)
+        if cached_bt is not None:
+            _BACKTEST_CACHE.move_to_end(bt_key)
+            return cached_bt
+        daily_df, bt_summary = run_rolling_backtest(
+            ctx["history"],
+            model_type=ctx["champ_entry"].model_type,
+            artifact=ctx["champ_artifact"],
+            config=ctx["config"],
+            spot_targets_df=ctx["spot_df"],
+            metrics=ctx["champ_entry"].metrics,
+            window_days=req.window_days,
+        )
+        res = {
+            "workload": req.workload,
+            "instance_type": ctx["selected_itype"] or ctx["config"].instance_type,
+            "availability_zone": ctx["selected_az"] or ctx["config"].region,
+            "window_days": req.window_days,
+            "summary": bt_summary,
+            "days": daily_df.to_dict(orient="records"),
+        }
+        _BACKTEST_CACHE[bt_key] = res
+        if len(_BACKTEST_CACHE) > _MAX_BACKTEST_CACHE:
+            _BACKTEST_CACHE.popitem(last=False)
+        return res
 
 
 @app.post("/api/compare-strategies")
@@ -608,12 +735,15 @@ def post_compare_strategies(req: OptimizeRequest) -> dict[str, Any]:
             allow_persisted_spot_exog=base_cfg.allow_persisted_spot_exog,
             min_instances=base_cfg.min_instances,
             max_instances=base_cfg.max_instances,
+            reserved_instances=base_cfg.reserved_instances,
+            savings_plan_discount_pct=base_cfg.savings_plan_discount_pct,
             burst_headroom_enabled=base_cfg.burst_headroom_enabled,
             burst_headroom_pct=burst_pct,
             hysteresis_cpu_pct=hysteresis_cpu_pct,
             max_spot_fraction=max_spot_fraction,
             min_spot_discount_pct=min_spot_discount_pct,
             spot_risk_weight=base_cfg.spot_risk_weight,
+            spot_az_count=base_cfg.spot_az_count,
             cpu_source=base_cfg.cpu_source,
             spot_source=base_cfg.spot_source,
         )
@@ -838,6 +968,7 @@ def post_mlops_retrain(req: RetrainRequest) -> dict[str, Any]:
         seed_model_path=DEFAULT_MODEL_PATH,
         trigger_reason=req.reason,
     )
+    _clear_forecast_cache()
     return {
         "status": report.status,
         "champion_before": report.champion_before,
@@ -870,6 +1001,7 @@ def post_mlops_rollback(req: RollbackRequest) -> dict[str, Any]:
             reason=req.reason,
             registry_dir=REGISTRY_DIR,
         )
+        _clear_forecast_cache()
     except (ValueError, KeyError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -933,6 +1065,7 @@ def post_ingest_mock(req: IngestMockRequest) -> dict[str, Any]:
         mock=True,
         output_path=DEFAULT_CSV_PATH,
     )
+    _clear_forecast_cache()
     hist = load_history(DEFAULT_CSV_PATH)
     fresh = check_freshness(hist.reset_index(), max_age_hours=6.0)
     return {

@@ -76,6 +76,8 @@ class OptimizerConfig:
     # Capacity sizing guardrails
     min_instances: int = 1
     max_instances: int | None = None
+    reserved_instances: int = 0
+    savings_plan_discount_pct: float = 0.30
     burst_headroom_enabled: bool = True
     burst_headroom_pct: float = 0.0
     hysteresis_cpu_pct: float = 0.0
@@ -84,6 +86,7 @@ class OptimizerConfig:
     max_spot_fraction: float = 0.65
     min_spot_discount_pct: float = 0.05
     spot_risk_weight: float = 0.5
+    spot_az_count: int = 1
     use_live_aws_pricing: bool = False
 
     # Explicit provenance tags (populated automatically by run_optimizer / callers)
@@ -104,12 +107,18 @@ class OptimizerConfig:
             raise ValueError("min_instances must be >= 1")
         if self.max_instances is not None and self.max_instances < self.min_instances:
             raise ValueError("max_instances must be >= min_instances")
+        if self.reserved_instances < 0:
+            raise ValueError("reserved_instances must be >= 0")
+        if not (0.0 <= self.savings_plan_discount_pct < 1.0):
+            raise ValueError("savings_plan_discount_pct must be in [0, 1)")
         if not (0.0 <= self.max_spot_fraction <= 1.0):
             raise ValueError("max_spot_fraction must be in [0, 1]")
         if not (0.0 <= self.min_spot_discount_pct < 1.0):
             raise ValueError("min_spot_discount_pct must be in [0, 1)")
         if self.spot_risk_weight < 0.0:
             raise ValueError("spot_risk_weight must be >= 0")
+        if self.spot_az_count < 1:
+            raise ValueError("spot_az_count must be >= 1")
         if self.hysteresis_cpu_pct < 0.0:
             raise ValueError("hysteresis_cpu_pct must be >= 0")
         if self.burst_headroom_pct < 0.0:
@@ -228,7 +237,7 @@ def forecast_cpu(
         enforce_stationarity=False,
         enforce_invertibility=False,
     )
-    res = mod.smooth(spec["params"])
+    res = mod.filter(spec["params"])
 
     forecast_obj = res.get_forecast(steps=horizon, exog=future_exog)
     point_forecast = forecast_obj.predicted_mean.clip(lower=0, upper=100)
@@ -384,6 +393,106 @@ def select_best_spot_target(
         on_demand_source=SourceKind(str(top["on_demand_source"])),
     )
     return best, ranking
+
+
+def select_diversified_spot_targets(
+    spot_targets_df: pd.DataFrame,
+    region: str = "us-east-1",
+    instance_type: str | None = None,
+    max_azs: int = 2,
+    risk_weight: float = 0.5,
+    lookback_hours: int = 168,
+    use_live_aws_pricing: bool = False,
+    manual_on_demand_override: float | None = None,
+) -> tuple[SpotTargetQuote, list[dict[str, Any]], pd.DataFrame]:
+    """
+    Selects up to `max_azs` lowest risk-adjusted AZ pools for `instance_type`
+    in `region`, allocating capacity weights inversely proportional to
+    risk-adjusted price (capped at 60% per single AZ when >= 2 AZs qualify).
+    Returns `(blended_quote, az_allocations, ranking_df)`.
+    """
+    _, ranking = select_best_spot_target(
+        spot_targets_df,
+        region=region,
+        instance_types=[instance_type] if instance_type else None,
+        risk_weight=risk_weight,
+        lookback_hours=lookback_hours,
+        use_live_aws_pricing=use_live_aws_pricing,
+        manual_on_demand_override=manual_on_demand_override,
+    )
+    selected_rows = ranking.head(max(1, max_azs)).copy().reset_index(drop=True)
+    if len(selected_rows) == 1:
+        top = selected_rows.iloc[0]
+        quote = SpotTargetQuote(
+            instance_type=str(top["instance_type"]),
+            availability_zone=str(top["availability_zone"]),
+            spot_median=float(top["spot_median"]),
+            spot_p95=float(top["spot_p95"]),
+            spot_max=float(top["spot_max"]),
+            spike_rate=float(top["spike_rate_pct"]) / 100.0,
+            risk_adjusted_spot_price=float(top["risk_adjusted_spot_price"]),
+            on_demand_price=float(top["on_demand_price"]),
+            expected_discount_pct=float(top["expected_discount_pct"]),
+            spot_source=SourceKind(str(top["spot_source"])),
+            on_demand_source=SourceKind(str(top["on_demand_source"])),
+        )
+        allocs = [
+            {
+                "instance_type": quote.instance_type,
+                "availability_zone": quote.availability_zone,
+                "weight": 1.0,
+                "share_pct": 100.0,
+                "spot_median": quote.spot_median,
+                "spot_p95": quote.spot_p95,
+                "risk_adjusted_spot_price": quote.risk_adjusted_spot_price,
+            }
+        ]
+        return quote, allocs, ranking
+
+    # Inverse-price weighting with single-AZ concentration cap (<= 60%)
+    inv = 1.0 / np.maximum(selected_rows["risk_adjusted_spot_price"].astype(float).values, 1e-5)
+    weights = inv / inv.sum()
+    if len(weights) >= 2:
+        weights = np.minimum(weights, 0.60)
+        weights = weights / weights.sum()
+
+    blended_median = float(np.sum(weights * selected_rows["spot_median"].astype(float).values))
+    # Splitting across independent AZs dampens synchronized tail spike magnitude
+    weighted_p95 = float(np.sum(weights * selected_rows["spot_p95"].astype(float).values))
+    diversified_p95 = blended_median + (weighted_p95 - blended_median) * float(np.sqrt(np.sum(weights**2)))
+    blended_max = float(np.sum(weights * selected_rows["spot_max"].astype(float).values))
+    blended_spike_rate = float(np.sum(weights * (selected_rows["spike_rate_pct"].astype(float).values / 100.0)))
+    blended_risk_adj = blended_median + risk_weight * max(0.0, diversified_p95 - blended_median)
+
+    od_price = float(selected_rows["on_demand_price"].iloc[0])
+    disc_pct = ((od_price - blended_risk_adj) / od_price * 100.0) if od_price > 0 else 0.0
+    az_label = " + ".join(str(az) for az in selected_rows["availability_zone"].tolist())
+    quote = SpotTargetQuote(
+        instance_type=str(selected_rows["instance_type"].iloc[0]),
+        availability_zone=az_label,
+        spot_median=round(blended_median, 5),
+        spot_p95=round(diversified_p95, 5),
+        spot_max=round(blended_max, 5),
+        spike_rate=round(blended_spike_rate, 4),
+        risk_adjusted_spot_price=round(blended_risk_adj, 5),
+        on_demand_price=od_price,
+        expected_discount_pct=round(disc_pct, 2),
+        spot_source=SourceKind(str(selected_rows["spot_source"].iloc[0])),
+        on_demand_source=SourceKind(str(selected_rows["on_demand_source"].iloc[0])),
+    )
+    allocs = [
+        {
+            "instance_type": str(row["instance_type"]),
+            "availability_zone": str(row["availability_zone"]),
+            "weight": round(float(w), 4),
+            "share_pct": round(float(w) * 100.0, 1),
+            "spot_median": float(row["spot_median"]),
+            "spot_p95": float(row["spot_p95"]),
+            "risk_adjusted_spot_price": float(row["risk_adjusted_spot_price"]),
+        }
+        for row, w in zip(selected_rows.to_dict(orient="records"), weights)
+    ]
+    return quote, allocs, ranking
 
 
 def estimate_burst_headroom_pct(history: pd.DataFrame, lookback_hours: int = 168) -> float:
@@ -647,6 +756,9 @@ def build_schedule(
                 max_spot_fraction=config.max_spot_fraction,
                 min_spot_discount_pct=config.min_spot_discount_pct,
                 spot_risk_weight=config.spot_risk_weight,
+                spot_az_count=config.spot_az_count,
+                reserved_instances=config.reserved_instances,
+                savings_plan_discount_pct=config.savings_plan_discount_pct,
                 use_live_aws_pricing=config.use_live_aws_pricing,
                 cpu_source=config.cpu_source,
                 spot_source=config.spot_source,
@@ -715,22 +827,34 @@ def build_schedule(
 # Cost & Risk Evaluation
 # --------------------------------------------------------------------------- #
 def price_schedule(schedule: pd.DataFrame, config: OptimizerConfig) -> pd.DataFrame:
-    """Adds dollar-cost, p95 spike Cost-at-Risk, and interruption fallback columns."""
+    """Adds dollar-cost, Savings Plan commitment, p95 spike Cost-at-Risk, and fallback columns."""
     out = schedule.copy()
     if "on_demand_price_per_hour" in out.columns:
         od_rate = out["on_demand_price_per_hour"].astype(float)
     else:
         od_rate = float(config.on_demand_price_per_hour or 0.0)
         out["on_demand_price_per_hour"] = od_rate
-    out["on_demand_cost"] = out["on_demand_count"] * od_rate
+
+    reserved_cap = int(max(0, config.reserved_instances))
+    sp_discount = float(config.savings_plan_discount_pct)
+    reserved_covered = np.minimum(out["on_demand_count"].astype(int), reserved_cap)
+    flex_od = (out["on_demand_count"].astype(int) - reserved_covered).clip(lower=0)
+    sp_rate = od_rate * (1.0 - sp_discount)
+
+    out["reserved_covered_count"] = reserved_covered
+    out["on_demand_flex_count"] = flex_od
+    out["reserved_cost"] = reserved_covered * sp_rate
+    out["on_demand_cost"] = flex_od * od_rate
     out["spot_cost"] = out["spot_count"] * out["spot_price_assumed"]
     out["spot_cost_p95"] = out["spot_count"] * out.get("spot_price_p95", out["spot_price_assumed"])
     out["risk_adjusted_spot_cost"] = out["spot_count"] * out.get(
         "spot_price_risk_adjusted", out["spot_price_assumed"]
     )
-    out["optimized_total_cost"] = out["on_demand_cost"] + out["spot_cost"]
-    out["p95_spike_total_cost"] = out["on_demand_cost"] + out["spot_cost_p95"]
-    out["risk_adjusted_total_cost"] = out["on_demand_cost"] + out["risk_adjusted_spot_cost"]
+    out["optimized_total_cost"] = out["reserved_cost"] + out["on_demand_cost"] + out["spot_cost"]
+    out["p95_spike_total_cost"] = out["reserved_cost"] + out["on_demand_cost"] + out["spot_cost_p95"]
+    out["risk_adjusted_total_cost"] = (
+        out["reserved_cost"] + out["on_demand_cost"] + out["risk_adjusted_spot_cost"]
+    )
 
     # Naive baseline & 1:1 Spot interruption fallback cost (identical upper bound)
     out["naive_all_on_demand_cost"] = out["total_instances"] * od_rate
@@ -755,6 +879,12 @@ def summarize_savings(priced_schedule: pd.DataFrame) -> dict:
     total_instances_sum = float(priced_schedule["total_instances"].sum())
     total_spot_sum = float(priced_schedule["spot_count"].sum())
     spot_exposure_pct = (total_spot_sum / total_instances_sum * 100.0) if total_instances_sum > 0 else 0.0
+    total_reserved_cost = float(priced_schedule.get("reserved_cost", 0.0).sum()) if "reserved_cost" in priced_schedule.columns else 0.0
+    avg_reserved = (
+        float(priced_schedule["reserved_covered_count"].mean())
+        if "reserved_covered_count" in priced_schedule.columns
+        else 0.0
+    )
 
     p95_total = float(priced_schedule.get("p95_spike_total_cost", priced_schedule["optimized_total_cost"]).sum())
     risk_adj_savings = float(
@@ -769,9 +899,11 @@ def summarize_savings(priced_schedule: pd.DataFrame) -> dict:
         "horizon_hours": len(priced_schedule),
         "naive_all_on_demand_cost": round(total_naive, 2),
         "optimized_cost": round(total_optimized, 2),
+        "total_reserved_cost": round(total_reserved_cost, 2),
         "total_savings": round(total_savings, 2),
         "savings_pct": round(pct_savings, 2),
         "avg_on_demand_instances": round(float(priced_schedule["on_demand_count"].mean()), 2),
+        "avg_reserved_instances": round(avg_reserved, 2),
         "avg_spot_instances": round(float(priced_schedule["spot_count"].mean()), 2),
         "spot_exposure_pct": round(spot_exposure_pct, 1),
         "p95_spike_total_cost": round(p95_total, 2),
@@ -833,3 +965,229 @@ def run_optimizer(
     priced = price_schedule(schedule, config)
     summary = summarize_savings(priced)
     return priced, summary
+
+
+def run_rolling_backtest(
+    history: pd.DataFrame,
+    model_type: str,
+    artifact: Any,
+    config: OptimizerConfig,
+    spot_targets_df: pd.DataFrame | None = None,
+    metrics: dict[str, float] | None = None,
+    window_days: int = 14,
+    horizon_hours: int = 24,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """
+    Replays daily non-overlapping 24h forecast + optimization decisions across
+    trailing historical days (`history`) without future leakage, comparing planned
+    costs against realized historical Spot prices and observed CPU load.
+    """
+    min_train_hours = 48
+    max_eval_hours = max(horizon_hours, len(history) - min_train_hours)
+    requested_hours = min(max_eval_hours, window_days * horizon_hours)
+    n_days = max(1, requested_hours // horizon_hours)
+    eval_start = max(min_train_hours, len(history) - n_days * horizon_hours)
+
+    exog_cols = list(artifact.get("exog_columns", [])) if isinstance(artifact, dict) else []
+    allow_spot = "spot_price_avg" in exog_cols
+
+    # Fast exact single-pass Kalman filter when SARIMAX uses leakage-free known-future calendar exog
+    res_filtered = None
+    if model_type == "sarimax" and not allow_spot:
+        mod_full = sm.tsa.statespace.SARIMAX(
+            history["cpu_avg"],
+            exog=history[exog_cols] if exog_cols else None,
+            order=artifact["order"],
+            seasonal_order=artifact["seasonal_order"],
+            enforce_stationarity=False,
+            enforce_invertibility=False,
+        )
+        res_filtered = mod_full.filter(artifact["params"])
+
+    daily_rows: list[dict[str, Any]] = []
+    hourly_maes: list[float] = []
+
+    for day_idx in range(n_days):
+        origin_idx = eval_start + day_idx * horizon_hours
+        block_end = min(len(history), origin_idx + horizon_hours)
+        if block_end - origin_idx < 12:
+            break
+
+        hist_slice = history.iloc[:origin_idx]
+        actual_block = history.iloc[origin_idx:block_end]
+        block_h = len(actual_block)
+
+        eff_cfg = OptimizerConfig(
+            instance_type=config.instance_type,
+            region=config.region,
+            availability_zone=config.availability_zone,
+            on_demand_price_per_hour=config.on_demand_price_per_hour,
+            on_demand_source=config.on_demand_source,
+            current_fleet_size=config.current_fleet_size,
+            target_utilization_pct=config.target_utilization_pct,
+            forecast_horizon_hours=block_h,
+            baseline_mode=config.baseline_mode,
+            allow_persisted_spot_exog=allow_spot,
+            min_instances=config.min_instances,
+            max_instances=config.max_instances,
+            reserved_instances=config.reserved_instances,
+            savings_plan_discount_pct=config.savings_plan_discount_pct,
+            burst_headroom_enabled=config.burst_headroom_enabled,
+            burst_headroom_pct=(
+                estimate_burst_headroom_pct(hist_slice) if config.burst_headroom_enabled else 0.0
+            ),
+            hysteresis_cpu_pct=config.hysteresis_cpu_pct,
+            max_spot_fraction=config.max_spot_fraction,
+            min_spot_discount_pct=config.min_spot_discount_pct,
+            spot_risk_weight=config.spot_risk_weight,
+            spot_az_count=config.spot_az_count,
+            cpu_source=config.cpu_source,
+            spot_source=config.spot_source,
+        )
+
+        if res_filtered is not None:
+            pred_obj = res_filtered.get_prediction(start=origin_idx, end=block_end - 1, dynamic=0)
+            point_fc = pred_obj.predicted_mean.clip(lower=0, upper=100)
+            conf_int = pred_obj.conf_int(alpha=0.05).clip(lower=0, upper=100)
+            conf_int.columns = ["cpu_lower", "cpu_upper"]
+        else:
+            point_fc, conf_int = forecast_with_champion(
+                hist_slice,
+                model_type=model_type,
+                artifact=artifact,
+                horizon=block_h,
+                metrics=metrics,
+                allow_persisted_spot=allow_spot,
+            )
+
+        # Past-only Spot price estimate up to origin_idx
+        origin_ts = hist_slice.index.max()
+        selected_itype = eff_cfg.instance_type
+        selected_az = eff_cfg.availability_zone
+        spot_median = float(hist_slice["spot_price_avg"].iloc[-min(len(hist_slice), 168) :].median())
+        spot_p95 = float(
+            hist_slice["spot_price_max"].iloc[-min(len(hist_slice), 168) :].quantile(0.95)
+        ) if "spot_price_max" in hist_slice.columns else spot_median
+        spot_risk_adj = spot_median + eff_cfg.spot_risk_weight * max(0.0, spot_p95 - spot_median)
+
+        past_spot_df = None
+        if spot_targets_df is not None and not spot_targets_df.empty:
+            ts_col = pd.to_datetime(spot_targets_df["timestamp"], utc=True)
+            past_spot_df = spot_targets_df[ts_col <= origin_ts]
+            if not past_spot_df.empty:
+                try:
+                    manual_od = (
+                        eff_cfg.on_demand_price_per_hour
+                        if eff_cfg.on_demand_source == SourceKind.MANUAL_OVERRIDE
+                        else None
+                    )
+                    if eff_cfg.spot_az_count > 1:
+                        best_t, _, _ = select_diversified_spot_targets(
+                            past_spot_df,
+                            region=eff_cfg.region,
+                            instance_type=eff_cfg.instance_type,
+                            max_azs=eff_cfg.spot_az_count,
+                            risk_weight=eff_cfg.spot_risk_weight,
+                            manual_on_demand_override=manual_od,
+                        )
+                    else:
+                        best_t, _ = select_best_spot_target(
+                            past_spot_df,
+                            region=eff_cfg.region,
+                            instance_types=[eff_cfg.instance_type],
+                            risk_weight=eff_cfg.spot_risk_weight,
+                            manual_on_demand_override=manual_od,
+                        )
+                    selected_itype = best_t.instance_type
+                    selected_az = best_t.availability_zone
+                    spot_median = best_t.spot_median
+                    spot_p95 = best_t.spot_p95
+                    spot_risk_adj = best_t.risk_adjusted_spot_price
+                except ValueError:
+                    pass
+
+        schedule = build_schedule_from_forecast(
+            point_fc,
+            conf_int,
+            last_spot_price=spot_median,
+            config=eff_cfg,
+            spot_p95_price=spot_p95,
+            spot_risk_adjusted_price=spot_risk_adj,
+            selected_instance_type=selected_itype,
+            selected_az=selected_az,
+            spot_forecast_method="trailing_quantile",
+        )
+        priced = price_schedule(schedule, eff_cfg)
+
+        # Realized evaluation against untouched actual_block
+        actual_spot_series = actual_block["spot_price_avg"].astype(float).values
+        if spot_targets_df is not None and not spot_targets_df.empty and selected_az:
+            az_list = [az.strip() for az in str(selected_az).split("+")]
+            block_spot = spot_targets_df[
+                (spot_targets_df["instance_type"] == selected_itype)
+                & (spot_targets_df["availability_zone"].isin(az_list))
+            ]
+            if not block_spot.empty:
+                pivot_s = block_spot.groupby("timestamp")["spot_price_avg"].mean().reindex(actual_block.index)
+                if not pivot_s.isna().all():
+                    actual_spot_series = pivot_s.ffill().bfill().astype(float).values
+
+        realized_spot_cost = float(np.sum(priced["spot_count"].astype(float).values * actual_spot_series))
+        realized_total_cost = float(priced["reserved_cost"].sum() + priced["on_demand_cost"].sum() + realized_spot_cost)
+        naive_cost = float(priced["naive_all_on_demand_cost"].sum())
+        planned_cost = float(priced["optimized_total_cost"].sum())
+        p95_cost = float(priced["p95_spike_total_cost"].sum())
+        realized_savings = naive_cost - realized_total_cost
+
+        actual_cpu = actual_block["cpu_avg"].astype(float).values
+        planned_instances = np.maximum(1.0, priced["total_instances"].astype(float).values)
+        realized_per_inst_cpu = actual_cpu * (eff_cfg.current_fleet_size / planned_instances)
+        sla_breach_hours = int(np.sum(realized_per_inst_cpu > eff_cfg.target_utilization_pct))
+        saturation_hours = int(np.sum(realized_per_inst_cpu >= 98.0))
+        day_mae = float(np.mean(np.abs(actual_cpu - point_fc.values)))
+        hourly_maes.append(day_mae)
+
+        total_inst = float(priced["total_instances"].sum())
+        spot_pct = (float(priced["spot_count"].sum()) / total_inst * 100.0) if total_inst > 0 else 0.0
+        cutoff_h = int((priced["allocation_mode"] == "economic_cutoff_on_demand").sum())
+
+        daily_rows.append(
+            {
+                "day_index": day_idx + 1,
+                "date": str(actual_block.index[0])[:10],
+                "hours": block_h,
+                "all_on_demand_cost": round(naive_cost, 2),
+                "planned_optimized_cost": round(planned_cost, 2),
+                "realized_optimized_cost": round(realized_total_cost, 2),
+                "p95_spike_cost": round(p95_cost, 2),
+                "realized_savings": round(realized_savings, 2),
+                "realized_savings_pct": round((realized_savings / naive_cost * 100.0) if naive_cost > 0 else 0.0, 2),
+                "avg_instances": round(float(priced["total_instances"].mean()), 2),
+                "spot_exposure_pct": round(spot_pct, 1),
+                "cutoff_hours": cutoff_h,
+                "sla_breach_hours": sla_breach_hours,
+                "saturation_hours": saturation_hours,
+                "cpu_mae": round(day_mae, 3),
+            }
+        )
+
+    df_out = pd.DataFrame(daily_rows)
+    total_od = float(df_out["all_on_demand_cost"].sum()) if not df_out.empty else 0.0
+    total_realized = float(df_out["realized_optimized_cost"].sum()) if not df_out.empty else 0.0
+    total_planned = float(df_out["planned_optimized_cost"].sum()) if not df_out.empty else 0.0
+    total_sav = total_od - total_realized
+    summary = {
+        "days_evaluated": int(len(df_out)),
+        "total_hours": int(df_out["hours"].sum()) if not df_out.empty else 0,
+        "total_all_on_demand_cost": round(total_od, 2),
+        "total_planned_cost": round(total_planned, 2),
+        "total_realized_cost": round(total_realized, 2),
+        "total_realized_savings": round(total_sav, 2),
+        "realized_savings_pct": round((total_sav / total_od * 100.0) if total_od > 0 else 0.0, 2),
+        "total_p95_risk_cost": round(float(df_out["p95_spike_cost"].sum()) if not df_out.empty else 0.0, 2),
+        "total_cutoff_hours": int(df_out["cutoff_hours"].sum()) if not df_out.empty else 0,
+        "total_sla_breach_hours": int(df_out["sla_breach_hours"].sum()) if not df_out.empty else 0,
+        "total_saturation_hours": int(df_out["saturation_hours"].sum()) if not df_out.empty else 0,
+        "avg_daily_mae": round(float(np.mean(hourly_maes)) if hourly_maes else 0.0, 3),
+    }
+    return df_out, summary

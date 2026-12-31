@@ -36,4 +36,7 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["python", "-m", "src.pipeline.daily_pipeline", "--mock"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health')"
+
+CMD ["sh", "-c", "python -m src.pipeline.daily_pipeline --mock && uvicorn src.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"]

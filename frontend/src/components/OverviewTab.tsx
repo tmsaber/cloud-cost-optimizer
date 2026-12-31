@@ -59,6 +59,8 @@ export function OverviewTab({ data, comparison, config }: OverviewTabProps) {
     () =>
       schedule.map((s) => ({
         hour: fmtHour(s.timestamp),
+        reserved: s.reserved_covered_count ?? 0,
+        onDemandFlex: s.on_demand_flex_count ?? s.on_demand_count,
         onDemand: s.on_demand_count,
         spot: s.spot_count,
         naiveCost: s.naive_all_on_demand_cost,
@@ -259,7 +261,14 @@ export function OverviewTab({ data, comparison, config }: OverviewTabProps) {
                   }}
                 />
                 <Legend wrapperStyle={{ fontSize: "12px" }} />
-                <Bar dataKey="onDemand" stackId="fleet" name="On-Demand Floor" fill="#2563EB" isAnimationActive={false} />
+                {config.reserved_instances > 0 ? (
+                  <>
+                    <Bar dataKey="reserved" stackId="fleet" name="Savings Plan Floor" fill="#0D9488" isAnimationActive={false} />
+                    <Bar dataKey="onDemandFlex" stackId="fleet" name="On-Demand Flex" fill="#2563EB" isAnimationActive={false} />
+                  </>
+                ) : (
+                  <Bar dataKey="onDemand" stackId="fleet" name="On-Demand Floor" fill="#2563EB" isAnimationActive={false} />
+                )}
                 <Bar dataKey="spot" stackId="fleet" name="Spot Burst" fill="#D97706" radius={[4, 4, 0, 0]} isAnimationActive={false} />
                 <ReferenceLine y={config.min_instances} stroke="#64748B" strokeDasharray="3 3" />
                 {config.max_instances ? (

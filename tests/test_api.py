@@ -179,3 +179,44 @@ def test_api_compare_strategies_and_nab_replay(tmp_path, monkeypatch):
     assert r_json["summary"]["cpu_source"] == "nab_historical"
     assert r_json["freshness"]["replay_mode"] is True
     assert len(r_json["schedule"]) == 24
+
+
+def test_api_backtest_multi_az_and_savings_plan(tmp_path, monkeypatch):
+    if not CSV_PATH.exists() or not DEFAULT_MODEL_PATH.exists():
+        pytest.skip("Sample CSV or production model missing.")
+
+    client = _patch_paths(tmp_path, monkeypatch)
+
+    opt = client.post(
+        "/api/optimize",
+        json={
+            "workload": "mock",
+            "region": "us-east-1",
+            "instance_type": "c5.xlarge",
+            "reserved_instances": 2,
+            "savings_plan_discount_pct": 0.3,
+            "spot_az_count": 2,
+        },
+    )
+    assert opt.status_code == 200
+    o_json = opt.json()
+    assert o_json["summary"]["total_reserved_cost"] >= 0.0
+    assert len(o_json["spot_az_allocations"]) == 2
+    assert sum(a["share_pct"] for a in o_json["spot_az_allocations"]) == pytest.approx(100.0, abs=0.3)
+
+    bt = client.post(
+        "/api/backtest",
+        json={
+            "workload": "mock",
+            "region": "us-east-1",
+            "instance_type": "c5.xlarge",
+            "reserved_instances": 1,
+            "spot_az_count": 2,
+            "window_days": 5,
+        },
+    )
+    assert bt.status_code == 200
+    b_json = bt.json()
+    assert b_json["summary"]["days_evaluated"] >= 3
+    assert len(b_json["days"]) == b_json["summary"]["days_evaluated"]
+    assert b_json["summary"]["total_realized_cost"] <= b_json["summary"]["total_all_on_demand_cost"]

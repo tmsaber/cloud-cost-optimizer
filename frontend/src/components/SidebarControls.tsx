@@ -391,6 +391,59 @@ export function SidebarControls({
           />
         </div>
       </div>
+
+      {/* Savings Plans & Multi-AZ Diversification */}
+      <div className="mt-5 space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+          3. Savings Plan &amp; Multi-AZ Spot
+        </h3>
+
+        <div>
+          <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            Spot AZ Diversification
+          </span>
+          <div className="mt-1 grid grid-cols-2 gap-1.5">
+            {(
+              [
+                [1, "Single Best AZ"],
+                [2, "Split Across 2 AZs"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => update("spot_az_count", val)}
+                className={`rounded-md border px-2 py-1 text-xs font-semibold transition ${
+                  config.spot_az_count === val
+                    ? "border-teal-600 bg-teal-600 text-white"
+                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label htmlFor="reserved-inst-input">Savings Plan Base (inst)</label>
+            <span className="tabular-nums text-teal-700 dark:text-teal-400">
+              {config.reserved_instances} inst ({Math.round(config.savings_plan_discount_pct * 100)}% off)
+            </span>
+          </div>
+          <input
+            id="reserved-inst-input"
+            type="range"
+            min={0}
+            max={8}
+            step={1}
+            value={config.reserved_instances}
+            onChange={(e) => update("reserved_instances", Number(e.target.value))}
+            className="mt-1 w-full accent-teal-600"
+          />
+        </div>
+      </div>
     </aside>
   );
 }

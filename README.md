@@ -1,16 +1,18 @@
 # Dynamic Energy & Cloud Cost Optimizer
 
 SARIMAX-based forecasting engine for AWS Auto Scaling Group compute load,
-paired with a Spot-vs-On-Demand cost optimization decision engine, formal
-data contract enforcement, automated daily pipeline with actuals backfill,
-and a Streamlit operational dashboard.
+paired with a risk-aware Spot-vs-On-Demand & Savings Plan cost optimization
+engine, out-of-sample rolling backtest simulator, formal data contract
+enforcement, automated daily MLOps pipeline with drift detection and
+champion/challenger versioning, and an interactive FastAPI + React FinOps web
+application (with legacy Streamlit fallback).
+
+![FinOps Forecast, 3-Tier Dispatch & Strategy Comparison](docs/images/overview.png)
 
 ## Repo structure
 
 ```
 cloud-cost-optimizer/
-├── app/
-│   └── streamlit_app.py             # Multi-tab operational dashboard
 ├── config/
 │   └── iam_policy.json              # Least-privilege read-only IAM policy
 ├── data/
@@ -141,7 +143,11 @@ python -m src.data.contract data/processed/cloud_metrics_hourly.csv
 # 3. Run the daily pipeline (validate -> backfill actuals -> forecast -> schedule)
 python -m src.pipeline.daily_pipeline --skip-ingest
 
-# 4. Launch the interactive dashboard
+# 4. Build & launch the interactive FastAPI + React web app (http://127.0.0.1:8000)
+cd frontend && npm install && npm run build && cd ..
+uvicorn src.api.app:app --port 8000
+
+# Or run the legacy Streamlit fallback dashboard:
 streamlit run app/streamlit_app.py
 ```
 
@@ -178,10 +184,11 @@ pytest tests/ -v
   (`mock_simulated`), On-Demand rates use `STATIC_ON_DEMAND_CATALOG`
   (`static_catalog_estimate`) unless overridden (`manual_override`), and all
   schedules and UI banners explicitly mark `is_simulated=True`.
-- **Short-horizon Spot estimation:** Future Spot allocation uses trailing
-  median + `p95` spike risk from recent lookback (`spot_prices_hourly.csv`)
-  with an economic cutoff (`min_spot_discount_pct`) and `max_spot_fraction`
-  cap, rather than a separate Spot price time-series forecast model.
+- **Spot price & spike estimation when fallback triggers:** Future Spot allocation
+  uses walk-forward validated XGBoost quantile (`p50`/`p95`) forecasts per
+  `(instance_type, availability_zone)` via `src/models/spot_forecaster.py`, and
+  automatically falls back to the trailing 168h median + `p95` estimator when a
+  short or non-improving series triggers the safety gate.
 
 ## MLOps Lifecycle, Registry & Scheduling
 
@@ -224,7 +231,9 @@ schtasks /Create /TN "CloudCostOptimizerDaily" /TR "powershell.exe -ExecutionPol
 
 - **GitHub Actions scheduling (`.github/workflows/daily_forecast.yml`):** Runs daily on cron (`0 6 * * *`) or manual `workflow_dispatch` strictly with deterministic `--mock` data (no live AWS credentials or paid infrastructure) and uploads forecast, schedule, and lifecycle reports as workflow artifacts.
 - **Spot Price & Spike Forecasting (`src/models/spot_forecaster.py`):** Evaluates a direct multi-horizon XGBoost quantile (`p50`/`p95`) Spot forecaster via walk-forward CV per selected `(instance_type, availability_zone)` and enforces per-hour economic cutoffs in `cost_optimizer.py` (automatically falling back to the trailing 168h quantile estimator if CV does not beat the baseline).
-- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, **Real AWS NAB Trace Replay** (`ec2_5f5533`, `grok_asg`, `asg_misconfig`, `ec2_ac20cd` via `POST /api/optimize`), **Side-by-Side Strategy Trade-Off Comparison** (`POST /api/compare-strategies`), dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges:
+- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, **Real AWS NAB Trace Replay** (`ec2_5f5533`, `grok_asg`, `asg_misconfig`, `ec2_ac20cd` via `POST /api/optimize`), **Side-by-Side Strategy Trade-Off Comparison** (`POST /api/compare-strategies`), **3-Tier Savings Plan + Multi-AZ Spot Diversification** controls (`select_diversified_spot_targets`), **Out-of-Sample Rolling Backtest Simulator** (`POST /api/backtest`, 7d/14d/30d ledger), thread-safe forecast/backtest caching, dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges.
+
+![Rolling Historical FinOps Backtest Simulator](docs/images/rolling-backtest.png)
 
 ```bash
 # Run integrated FastAPI backend + built React UI on http://127.0.0.1:8000
@@ -236,7 +245,7 @@ uvicorn src.api.app:app --reload --port 8000
 cd frontend && npm run dev
 ```
 
-- **Docker Packaging (`Dockerfile`, `docker-compose.yml`):** Runs the deterministic simulation pipeline and FastAPI + React web app reproducibly in containers without needing a local setup or AWS account:
+- **Docker Packaging & Cloud Container Deployment (`Dockerfile`, `docker-compose.yml`, `render.yaml`):** The multi-stage Docker image builds the React SPA, seeds fresh deterministic mock telemetry on container startup (`--mock`, no AWS credentials needed), and serves the unified FastAPI + React web app on `0.0.0.0:${PORT:-8000}`:
 
 ```bash
 # Run deterministic mock ingestion, contract check, and daily pipeline in Docker
@@ -244,7 +253,13 @@ docker compose run --rm pipeline
 
 # Start the containerized FastAPI + React web app (http://localhost:8000)
 docker compose up -d dashboard
+
+# Single-container web server deployment (Render / Fly.io / Hugging Face Spaces)
+docker build -t cloud-cost-optimizer .
+docker run -p 8000:8000 cloud-cost-optimizer
 ```
+
+> **One-click free-tier container deploy:** Connect `tmsaber/cloud-cost-optimizer` on **Render** (`render.yaml` Docker Blueprint) or **Hugging Face Spaces / Fly.io** using the root `Dockerfile` — the container runs completely offline/simulated via deterministic mock data + cached NAB traces with zero paid AWS account required.
 
 ## Roadmap & MLOps Status
 
