@@ -91,8 +91,32 @@ export function SidebarControls({
         Interactive what-if guardrails (offline simulation mode).
       </p>
 
+      {/* Workload Replay Source */}
+      <div className="mt-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <label htmlFor="workload-select" className="block text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+          0. Workload Telemetry Source
+        </label>
+        <select
+          id="workload-select"
+          value={config.workload}
+          onChange={(e) => update("workload", e.target.value)}
+          className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+        >
+          {(options?.workloads ?? [{ id: "mock", label: "Deterministic AWS Simulation (30d)", kind: "mock_simulated", description: "", cached: true }]).map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.label}
+            </option>
+          ))}
+        </select>
+        {options?.workloads?.find((w) => w.id === config.workload)?.description ? (
+          <p className="mt-1 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
+            {options.workloads.find((w) => w.id === config.workload)?.description}
+          </p>
+        ) : null}
+      </div>
+
       {/* Quick Presets */}
-      <div className="mt-4">
+      <div className="mt-4 border-t border-slate-200 pt-4 dark:border-slate-800">
         <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
           Quick Strategy Presets
         </span>

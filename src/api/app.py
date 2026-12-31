@@ -39,8 +39,18 @@ from src.cost_optimizer import (  # noqa: E402
     summarize_savings,
 )
 from src.data.contract import CONTRACT, check_freshness, validate_contract  # noqa: E402
+from src.data.nab_loader import (  # noqa: E402
+    NAB_DATASETS,
+    NAB_RAW_DIR,
+    fetch_nab_csv,
+    nab_to_hourly_contract_df,
+)
 from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
-from src.ingest_aws_data import run_ingestion  # noqa: E402
+from src.ingest_aws_data import (  # noqa: E402
+    aggregate_spot_prices_by_target,
+    mock_spot_price_series,
+    run_ingestion,
+)
 from src.mlops.drift import evaluate_drift  # noqa: E402
 from src.mlops.lifecycle import (  # noqa: E402
     PromotionGateConfig,
@@ -72,9 +82,11 @@ PREDICTIONS_DIR = REPO_ROOT / "data" / "predictions"
 REGISTRY_DIR = DEFAULT_REGISTRY_DIR
 MLRUNS_DIR = DEFAULT_MLRUNS_DIR
 FRONTEND_DIST_DIR = REPO_ROOT / "frontend" / "dist"
+NAB_CACHE_DIR = NAB_RAW_DIR
 
 
 class OptimizeRequest(BaseModel):
+    workload: str = "mock"
     region: str = "us-east-1"
     instance_type: str = "c5.xlarge"
     manual_on_demand_price: float | None = Field(default=None, ge=0.0)
@@ -212,30 +224,121 @@ def get_options() -> dict[str, Any]:
             except KeyError:
                 continue
         catalog[reg] = reg_rates
+
+    workloads: list[dict[str, Any]] = [
+        {
+            "id": "mock",
+            "label": "Deterministic AWS Simulation (30d)",
+            "kind": "mock_simulated",
+            "description": "Wall-clock synthetic CloudWatch ASG + multi-AZ Spot stream.",
+            "cached": DEFAULT_CSV_PATH.exists(),
+        }
+    ]
+    for key, spec in NAB_DATASETS.items():
+        workloads.append(
+            {
+                "id": f"nab:{key}",
+                "label": f"NAB Real AWS Trace · {key}",
+                "kind": "nab_historical",
+                "description": spec.description,
+                "cached": (NAB_CACHE_DIR / f"{key}.csv").exists(),
+            }
+        )
+
     return {
         "regions": regions,
         "instance_types": itypes,
         "on_demand_catalog": catalog,
+        "workloads": workloads,
     }
 
 
-@app.post("/api/optimize")
-def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
+def _load_workload_data(
+    workload: str,
+    region: str,
+) -> tuple[pd.DataFrame, pd.DataFrame | None, SourceKind, SourceKind, dict[str, Any], bool]:
+    if not workload or workload == "mock":
+        if not DEFAULT_CSV_PATH.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Processed metrics file missing at {DEFAULT_CSV_PATH}. "
+                    "Click 'Refresh Mock Data' or run `python src/ingest_aws_data.py --mock`."
+                ),
+            )
+        history = load_history(DEFAULT_CSV_PATH)
+        fresh = check_freshness(history.reset_index(), max_age_hours=6.0)
+        cpu_source = SourceKind.MOCK_SIMULATED
+        spot_source = SourceKind.PERSISTED_ESTIMATE
+        if DEFAULT_PROVENANCE_PATH.exists():
+            prov = DataProvenance.load(DEFAULT_PROVENANCE_PATH)
+            cpu_source = prov.cpu_source
+            spot_source = prov.spot_source
+        spot_df = load_spot_targets(DEFAULT_SPOT_PATH) if DEFAULT_SPOT_PATH.exists() else None
+        freshness_dict = {
+            "is_fresh": bool(fresh.is_fresh),
+            "age_hours": round(float(fresh.age_hours), 2),
+            "last_timestamp": str(fresh.last_timestamp),
+            "message": fresh.message,
+            "replay_mode": False,
+        }
+        return history, spot_df, cpu_source, spot_source, freshness_dict, False
+
+    if workload.startswith("nab:"):
+        dataset_key = workload.split(":", 1)[1]
+        if dataset_key not in NAB_DATASETS:
+            raise HTTPException(status_code=400, detail=f"Unknown NAB dataset {dataset_key!r}.")
+        spec = NAB_DATASETS[dataset_key]
+        try:
+            raw_df = fetch_nab_csv(dataset_key, cache_dir=NAB_CACHE_DIR)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not load NAB trace {dataset_key!r}: {exc}",
+            ) from exc
+
+        hourly_df = nab_to_hourly_contract_df(raw_df)
+        if len(hourly_df) > 720:
+            hourly_df = hourly_df.iloc[-720:].reset_index(drop=True)
+        history = hourly_df.set_index("timestamp").sort_index()
+        history.index.freq = "h"
+
+        raw_spot = mock_spot_price_series(
+            start=history.index.min().to_pydatetime(),
+            end=history.index.max().to_pydatetime(),
+            instance_types=["c5.xlarge", "m5.xlarge"],
+            azs=[f"{region}a", f"{region}b"],
+        )
+        spot_df = aggregate_spot_prices_by_target(raw_spot, price_source=SourceKind.MOCK_SIMULATED)
+        freshness_dict = {
+            "is_fresh": True,
+            "age_hours": 0.0,
+            "last_timestamp": str(history.index.max()),
+            "message": f"Historical NAB replay ({spec.key}): {spec.description}",
+            "replay_mode": True,
+        }
+        return history, spot_df, SourceKind.NAB_HISTORICAL, SourceKind.MOCK_SIMULATED, freshness_dict, True
+
+    raise HTTPException(status_code=400, detail=f"Unsupported workload selector {workload!r}.")
+
+
+def _prepare_optimization_context(req: OptimizeRequest) -> dict[str, Any]:
     if req.max_instances is not None and req.max_instances < req.min_instances:
         raise HTTPException(
             status_code=422,
             detail="max_instances must be greater than or equal to min_instances.",
         )
+    if not DEFAULT_MODEL_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Production model missing at {DEFAULT_MODEL_PATH}.",
+        )
+    init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
+    champ_entry, champ_artifact = load_champion_model(REGISTRY_DIR)
 
-    history, champ_entry, champ_artifact = _ensure_history_and_champion()
-    fresh = check_freshness(history.reset_index(), max_age_hours=6.0)
-
-    cpu_source = SourceKind.MOCK_SIMULATED
-    spot_source = SourceKind.PERSISTED_ESTIMATE
-    if DEFAULT_PROVENANCE_PATH.exists():
-        prov = DataProvenance.load(DEFAULT_PROVENANCE_PATH)
-        cpu_source = prov.cpu_source
-        spot_source = prov.spot_source
+    history, spot_df, cpu_source, spot_source, freshness_dict, is_replay = _load_workload_data(
+        req.workload, req.region
+    )
 
     od_source = (
         SourceKind.MANUAL_OVERRIDE
@@ -282,7 +385,6 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
         allow_persisted_spot=config.allow_persisted_spot_exog,
     )
 
-    spot_df = load_spot_targets(DEFAULT_SPOT_PATH) if DEFAULT_SPOT_PATH.exists() else None
     spot_fc_result: SpotForecastResult | None = None
     selected_itype = None
     selected_az = None
@@ -345,15 +447,36 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
         config.on_demand_price_per_hour = od_q.price_per_hour
         config.on_demand_source = od_q.source
 
+    return {
+        "history": history,
+        "champ_entry": champ_entry,
+        "champ_artifact": champ_artifact,
+        "freshness": freshness_dict,
+        "is_replay": is_replay,
+        "config": config,
+        "point_forecast": point_forecast,
+        "conf_int": conf_int,
+        "last_spot": last_spot,
+        "spot_p95": spot_p95,
+        "spot_risk_adj": spot_risk_adj,
+        "selected_itype": selected_itype,
+        "selected_az": selected_az,
+        "spot_fc_result": spot_fc_result,
+        "ranking_rows": ranking_rows,
+    }
+
+
+def _run_strategy(ctx: dict[str, Any], cfg: OptimizerConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
+    spot_fc_result: SpotForecastResult | None = ctx["spot_fc_result"]
     schedule = build_schedule_from_forecast(
-        point_forecast,
-        conf_int,
-        last_spot_price=last_spot,
-        config=config,
-        spot_p95_price=spot_p95,
-        spot_risk_adjusted_price=spot_risk_adj,
-        selected_instance_type=selected_itype,
-        selected_az=selected_az,
+        ctx["point_forecast"],
+        ctx["conf_int"],
+        last_spot_price=ctx["last_spot"],
+        config=cfg,
+        spot_p95_price=ctx["spot_p95"],
+        spot_risk_adjusted_price=ctx["spot_risk_adj"],
+        selected_instance_type=ctx["selected_itype"],
+        selected_az=ctx["selected_az"],
         spot_price_forecast=(
             spot_fc_result.p50
             if spot_fc_result and spot_fc_result.method == "xgboost_quantile"
@@ -368,11 +491,26 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
             spot_fc_result.method if spot_fc_result else "trailing_quantile"
         ),
     )
-    priced = price_schedule(schedule, config)
+    priced = price_schedule(schedule, cfg)
     summary = summarize_savings(priced)
+    return priced, summary
+
+
+@app.post("/api/optimize")
+def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
+    ctx = _prepare_optimization_context(req)
+    config: OptimizerConfig = ctx["config"]
+    champ_entry = ctx["champ_entry"]
+    champ_artifact = ctx["champ_artifact"]
+    spot_fc_result: SpotForecastResult | None = ctx["spot_fc_result"]
+    history: pd.DataFrame = ctx["history"]
+
+    priced, summary = _run_strategy(ctx, config)
     summary["burst_headroom_pct"] = round(float(config.burst_headroom_pct), 2)
     summary["champion_version"] = champ_entry.version_id
     summary["champion_model_type"] = champ_entry.model_type
+    summary["workload"] = req.workload
+    summary["replay_mode"] = bool(ctx["is_replay"])
     summary["cutoff_price_threshold"] = round(
         float(config.on_demand_price_per_hour or 0.0) * (1.0 - config.min_spot_discount_pct),
         5,
@@ -433,15 +571,100 @@ def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
 
     return {
         "summary": summary,
-        "freshness": {
-            "is_fresh": bool(fresh.is_fresh),
-            "age_hours": round(float(fresh.age_hours), 2),
-            "last_timestamp": str(fresh.last_timestamp),
-            "message": fresh.message,
-        },
+        "freshness": ctx["freshness"],
         "observed_tail": observed_tail,
         "schedule": schedule_rows,
-        "spot_ranking": ranking_rows,
+        "spot_ranking": ctx["ranking_rows"],
+    }
+
+
+@app.post("/api/compare-strategies")
+def post_compare_strategies(req: OptimizeRequest) -> dict[str, Any]:
+    """Evaluates Custom vs Balanced vs Max Savings vs High Reliability on one shared forecast."""
+    ctx = _prepare_optimization_context(req)
+    base_cfg: OptimizerConfig = ctx["config"]
+    burst_pct = (
+        float(base_cfg.burst_headroom_pct)
+        if base_cfg.burst_headroom_enabled
+        else 0.0
+    )
+
+    def _clone_cfg(
+        target_util: float,
+        baseline_mode: Literal["lower", "point"],
+        max_spot_fraction: float,
+        min_spot_discount_pct: float,
+        hysteresis_cpu_pct: float,
+    ) -> OptimizerConfig:
+        return OptimizerConfig(
+            instance_type=base_cfg.instance_type,
+            region=base_cfg.region,
+            on_demand_price_per_hour=base_cfg.on_demand_price_per_hour,
+            on_demand_source=base_cfg.on_demand_source,
+            current_fleet_size=base_cfg.current_fleet_size,
+            target_utilization_pct=target_util,
+            forecast_horizon_hours=base_cfg.forecast_horizon_hours,
+            baseline_mode=baseline_mode,
+            allow_persisted_spot_exog=base_cfg.allow_persisted_spot_exog,
+            min_instances=base_cfg.min_instances,
+            max_instances=base_cfg.max_instances,
+            burst_headroom_enabled=base_cfg.burst_headroom_enabled,
+            burst_headroom_pct=burst_pct,
+            hysteresis_cpu_pct=hysteresis_cpu_pct,
+            max_spot_fraction=max_spot_fraction,
+            min_spot_discount_pct=min_spot_discount_pct,
+            spot_risk_weight=base_cfg.spot_risk_weight,
+            cpu_source=base_cfg.cpu_source,
+            spot_source=base_cfg.spot_source,
+        )
+
+    presets: list[tuple[str, str, OptimizerConfig]] = [
+        ("Current Custom", "Active simulator slider configuration", base_cfg),
+        (
+            "Balanced FinOps",
+            "70% ceiling · Lower CI floor · 65% max Spot",
+            _clone_cfg(70.0, "lower", 0.65, 0.05, 3.0),
+        ),
+        (
+            "Max Savings",
+            "75% ceiling · Lower CI floor · 80% max Spot",
+            _clone_cfg(75.0, "lower", 0.80, 0.05, 2.0),
+        ),
+        (
+            "High Reliability",
+            "60% ceiling · Point floor · 35% max Spot",
+            _clone_cfg(60.0, "point", 0.35, 0.15, 4.0),
+        ),
+    ]
+
+    rows = []
+    for name, desc, cfg in presets:
+        _, smry = _run_strategy(ctx, cfg)
+        rows.append(
+            {
+                "name": name,
+                "description": desc,
+                "baseline_mode": cfg.baseline_mode,
+                "target_utilization_pct": cfg.target_utilization_pct,
+                "max_spot_pct": round(cfg.max_spot_fraction * 100),
+                "naive_cost": smry["naive_all_on_demand_cost"],
+                "optimized_cost": smry["optimized_cost"],
+                "total_savings": smry["total_savings"],
+                "savings_pct": smry["savings_pct"],
+                "p95_spike_total_cost": smry["p95_spike_total_cost"],
+                "risk_adjusted_savings": smry["risk_adjusted_savings"],
+                "spot_exposure_pct": smry["spot_exposure_pct"],
+                "avg_on_demand_instances": smry["avg_on_demand_instances"],
+                "avg_spot_instances": smry["avg_spot_instances"],
+                "economic_cutoff_hours": smry["economic_cutoff_hours"],
+            }
+        )
+
+    return {
+        "workload": req.workload,
+        "selected_instance_type": ctx["selected_itype"] or base_cfg.instance_type,
+        "selected_availability_zone": ctx["selected_az"] or base_cfg.region,
+        "strategies": rows,
     }
 
 

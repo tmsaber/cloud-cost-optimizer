@@ -224,7 +224,7 @@ schtasks /Create /TN "CloudCostOptimizerDaily" /TR "powershell.exe -ExecutionPol
 
 - **GitHub Actions scheduling (`.github/workflows/daily_forecast.yml`):** Runs daily on cron (`0 6 * * *`) or manual `workflow_dispatch` strictly with deterministic `--mock` data (no live AWS credentials or paid infrastructure) and uploads forecast, schedule, and lifecycle reports as workflow artifacts.
 - **Spot Price & Spike Forecasting (`src/models/spot_forecaster.py`):** Evaluates a direct multi-horizon XGBoost quantile (`p50`/`p95`) Spot forecaster via walk-forward CV per selected `(instance_type, availability_zone)` and enforces per-hour economic cutoffs in `cost_optimizer.py` (automatically falling back to the trailing 168h quantile estimator if CV does not beat the baseline).
-- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges:
+- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, **Real AWS NAB Trace Replay** (`ec2_5f5533`, `grok_asg`, `asg_misconfig`, `ec2_ac20cd` via `POST /api/optimize`), **Side-by-Side Strategy Trade-Off Comparison** (`POST /api/compare-strategies`), dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges:
 
 ```bash
 # Run integrated FastAPI backend + built React UI on http://127.0.0.1:8000
