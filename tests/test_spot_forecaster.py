@@ -120,15 +120,17 @@ def test_docker_packaging_configs_are_valid_and_simulation_safe():
     dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
 
+    assert "FROM node:22-alpine AS frontend-builder" in dockerfile
     assert "FROM python:3.11-slim" in dockerfile
     assert "USER appuser" in dockerfile
     assert "--mock" in dockerfile
     assert "AWS_ACCESS_KEY_ID" not in dockerfile
     assert ".env" in dockerignore
     assert "mlruns/" in dockerignore
+    assert "frontend/node_modules/" in dockerignore
 
     assert "pipeline" in compose["services"]
     assert "dashboard" in compose["services"]
     assert "--mock" in compose["services"]["pipeline"]["command"]
-    assert "8501:8501" in compose["services"]["dashboard"]["ports"]
+    assert "8000:8000" in compose["services"]["dashboard"]["ports"]
     assert "healthcheck" in compose["services"]["dashboard"]

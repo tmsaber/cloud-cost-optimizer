@@ -1,0 +1,736 @@
+"""
+app.py
+
+FastAPI backend serving the Cloud Cost Optimizer REST API and optional built
+React static bundle (`frontend/dist/`).
+
+Run locally:
+    uvicorn src.api.app:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import logging
+import pathlib
+import sys
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import pandas as pd
+from pydantic import BaseModel, Field
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.cost_optimizer import (  # noqa: E402
+    DEFAULT_MODEL_PATH as _DEFAULT_MODEL_PATH,
+    OptimizerConfig,
+    build_schedule_from_forecast,
+    estimate_burst_headroom_pct,
+    forecast_with_champion,
+    load_history,
+    load_spot_targets,
+    price_schedule,
+    select_best_spot_target,
+    summarize_savings,
+)
+from src.data.contract import CONTRACT, check_freshness, validate_contract  # noqa: E402
+from src.data.provenance import DataProvenance, SourceKind  # noqa: E402
+from src.ingest_aws_data import run_ingestion  # noqa: E402
+from src.mlops.drift import evaluate_drift  # noqa: E402
+from src.mlops.lifecycle import (  # noqa: E402
+    PromotionGateConfig,
+    retrain_and_evaluate,
+)
+from src.mlops.registry import (  # noqa: E402
+    DEFAULT_REGISTRY_DIR,
+    init_registry,
+    list_versions as list_registry_versions,
+    load_champion_model,
+    load_manifest as load_registry_manifest,
+    rollback_champion,
+)
+from src.mlops.tracking import DEFAULT_MLRUNS_DIR, list_tracked_runs  # noqa: E402
+from src.models.spot_forecaster import SpotForecastResult, forecast_spot_prices  # noqa: E402
+from src.pricing.aws_pricing import (  # noqa: E402
+    resolve_on_demand_price,
+    supported_instance_types,
+    supported_regions,
+)
+
+log = logging.getLogger("api")
+
+DEFAULT_CSV_PATH = REPO_ROOT / "data" / "processed" / "cloud_metrics_hourly.csv"
+DEFAULT_SPOT_PATH = REPO_ROOT / "data" / "processed" / "spot_prices_hourly.csv"
+DEFAULT_PROVENANCE_PATH = REPO_ROOT / "data" / "processed" / "ingestion_metadata.json"
+DEFAULT_MODEL_PATH = _DEFAULT_MODEL_PATH
+PREDICTIONS_DIR = REPO_ROOT / "data" / "predictions"
+REGISTRY_DIR = DEFAULT_REGISTRY_DIR
+MLRUNS_DIR = DEFAULT_MLRUNS_DIR
+FRONTEND_DIST_DIR = REPO_ROOT / "frontend" / "dist"
+
+
+class OptimizeRequest(BaseModel):
+    region: str = "us-east-1"
+    instance_type: str = "c5.xlarge"
+    manual_on_demand_price: float | None = Field(default=None, ge=0.0)
+    current_fleet_size: int = Field(default=4, ge=1, le=500)
+    target_utilization_pct: float = Field(default=70.0, ge=20.0, le=95.0)
+    baseline_mode: Literal["lower", "point"] = "lower"
+    min_instances: int = Field(default=1, ge=1, le=500)
+    max_instances: int | None = Field(default=12, ge=1, le=1000)
+    max_spot_fraction: float = Field(default=0.65, ge=0.0, le=1.0)
+    min_spot_discount_pct: float = Field(default=0.05, ge=0.0, le=0.9)
+    hysteresis_cpu_pct: float = Field(default=3.0, ge=0.0, le=25.0)
+    burst_headroom_enabled: bool = True
+    spot_risk_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class RetrainRequest(BaseModel):
+    n_folds: int = Field(default=3, ge=1, le=5)
+    sarimax_maxiter: int = Field(default=80, ge=15, le=300)
+    reason: str = "web_ui_retrain"
+
+
+class RollbackRequest(BaseModel):
+    version_id: str | None = None
+    reason: str = "Web UI operator rollback"
+
+
+class IngestMockRequest(BaseModel):
+    lookback_days: int = Field(default=30, ge=7, le=90)
+
+
+def _clean_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+        return float(val)
+    except Exception:
+        return None
+
+
+def _ensure_history_and_champion() -> tuple[pd.DataFrame, Any, Any]:
+    if not DEFAULT_CSV_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Processed metrics file missing at {DEFAULT_CSV_PATH}. "
+                "Click 'Refresh Mock Data' or run `python src/ingest_aws_data.py --mock`."
+            ),
+        )
+    if not DEFAULT_MODEL_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Production model missing at {DEFAULT_MODEL_PATH}.",
+        )
+    init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
+    champ_entry, champ_artifact = load_champion_model(REGISTRY_DIR)
+    history = load_history(DEFAULT_CSV_PATH)
+    return history, champ_entry, champ_artifact
+
+
+app = FastAPI(
+    title="Cloud Cost Optimizer API",
+    version="1.0.0",
+    description="Simulation-safe FinOps forecasting, Spot risk optimization, and MLOps lifecycle API.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+def get_health() -> dict[str, Any]:
+    history_exists = DEFAULT_CSV_PATH.exists()
+    model_exists = DEFAULT_MODEL_PATH.exists()
+    champ_vid = "unknown"
+    champ_type = "unknown"
+    if model_exists:
+        try:
+            init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
+            champ_entry, _ = load_champion_model(REGISTRY_DIR)
+            champ_vid = champ_entry.version_id
+            champ_type = champ_entry.model_type
+        except Exception as exc:
+            log.warning("Health champion lookup warning: %s", exc)
+
+    freshness_info: dict[str, Any] = {
+        "is_fresh": False,
+        "age_hours": None,
+        "last_timestamp": None,
+        "message": "Metrics CSV not found yet.",
+    }
+    if history_exists:
+        try:
+            hist = load_history(DEFAULT_CSV_PATH)
+            fresh = check_freshness(hist.reset_index(), max_age_hours=6.0)
+            freshness_info = {
+                "is_fresh": bool(fresh.is_fresh),
+                "age_hours": round(float(fresh.age_hours), 2),
+                "last_timestamp": str(fresh.last_timestamp),
+                "message": fresh.message,
+            }
+        except Exception as exc:
+            freshness_info["message"] = str(exc)
+
+    return {
+        "status": "ok" if (history_exists and model_exists) else "degraded",
+        "simulation_mode": True,
+        "active_champion_version": champ_vid,
+        "active_model_type": champ_type,
+        "freshness": freshness_info,
+    }
+
+
+@app.get("/api/options")
+def get_options() -> dict[str, Any]:
+    regions = supported_regions()
+    itypes = supported_instance_types()
+    catalog: dict[str, dict[str, float]] = {}
+    for reg in regions:
+        reg_rates: dict[str, float] = {}
+        for itype in itypes:
+            try:
+                reg_rates[itype] = round(resolve_on_demand_price(itype, region=reg).price_per_hour, 4)
+            except KeyError:
+                continue
+        catalog[reg] = reg_rates
+    return {
+        "regions": regions,
+        "instance_types": itypes,
+        "on_demand_catalog": catalog,
+    }
+
+
+@app.post("/api/optimize")
+def post_optimize(req: OptimizeRequest) -> dict[str, Any]:
+    if req.max_instances is not None and req.max_instances < req.min_instances:
+        raise HTTPException(
+            status_code=422,
+            detail="max_instances must be greater than or equal to min_instances.",
+        )
+
+    history, champ_entry, champ_artifact = _ensure_history_and_champion()
+    fresh = check_freshness(history.reset_index(), max_age_hours=6.0)
+
+    cpu_source = SourceKind.MOCK_SIMULATED
+    spot_source = SourceKind.PERSISTED_ESTIMATE
+    if DEFAULT_PROVENANCE_PATH.exists():
+        prov = DataProvenance.load(DEFAULT_PROVENANCE_PATH)
+        cpu_source = prov.cpu_source
+        spot_source = prov.spot_source
+
+    od_source = (
+        SourceKind.MANUAL_OVERRIDE
+        if req.manual_on_demand_price is not None
+        else resolve_on_demand_price(req.instance_type, region=req.region).source
+    )
+
+    exog_cols = (
+        list(champ_artifact.get("exog_columns", []))
+        if isinstance(champ_artifact, dict)
+        else []
+    )
+    allow_legacy_spot = "spot_price_avg" in exog_cols
+
+    config = OptimizerConfig(
+        instance_type=req.instance_type,
+        region=req.region,
+        on_demand_price_per_hour=req.manual_on_demand_price,
+        on_demand_source=od_source,
+        current_fleet_size=req.current_fleet_size,
+        target_utilization_pct=req.target_utilization_pct,
+        forecast_horizon_hours=24,
+        baseline_mode=req.baseline_mode,
+        allow_persisted_spot_exog=allow_legacy_spot,
+        min_instances=req.min_instances,
+        max_instances=req.max_instances,
+        max_spot_fraction=req.max_spot_fraction,
+        min_spot_discount_pct=req.min_spot_discount_pct,
+        hysteresis_cpu_pct=req.hysteresis_cpu_pct,
+        burst_headroom_enabled=req.burst_headroom_enabled,
+        spot_risk_weight=req.spot_risk_weight,
+        cpu_source=cpu_source,
+        spot_source=spot_source,
+    )
+    if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
+        config.burst_headroom_pct = estimate_burst_headroom_pct(history)
+
+    point_forecast, conf_int = forecast_with_champion(
+        history,
+        model_type=champ_entry.model_type,
+        artifact=champ_artifact,
+        horizon=config.forecast_horizon_hours,
+        metrics=champ_entry.metrics,
+        allow_persisted_spot=config.allow_persisted_spot_exog,
+    )
+
+    spot_df = load_spot_targets(DEFAULT_SPOT_PATH) if DEFAULT_SPOT_PATH.exists() else None
+    spot_fc_result: SpotForecastResult | None = None
+    selected_itype = None
+    selected_az = None
+    spot_p95 = None
+    spot_risk_adj = None
+    ranking_rows: list[dict[str, Any]] = []
+
+    if spot_df is not None and not spot_df.empty:
+        manual_od = (
+            config.on_demand_price_per_hour
+            if config.on_demand_source == SourceKind.MANUAL_OVERRIDE
+            else None
+        )
+        try:
+            best_t, _ = select_best_spot_target(
+                spot_df,
+                region=config.region,
+                instance_types=[config.instance_type] if config.instance_type else None,
+                risk_weight=config.spot_risk_weight,
+                manual_on_demand_override=manual_od,
+            )
+            last_spot = best_t.spot_median
+            spot_p95 = best_t.spot_p95
+            spot_risk_adj = best_t.risk_adjusted_spot_price
+            selected_itype = best_t.instance_type
+            selected_az = best_t.availability_zone
+            config.on_demand_price_per_hour = best_t.on_demand_price
+            config.on_demand_source = best_t.on_demand_source
+            config.spot_source = best_t.spot_source
+            target_hist = spot_df[
+                (spot_df["instance_type"] == best_t.instance_type)
+                & (spot_df["availability_zone"] == best_t.availability_zone)
+            ]
+            spot_fc_result = forecast_spot_prices(
+                target_hist, horizon=config.forecast_horizon_hours
+            )
+        except ValueError:
+            last_spot = float(history["spot_price_avg"].iloc[-min(len(history), 168) :].median())
+            spot_fc_result = forecast_spot_prices(history, horizon=config.forecast_horizon_hours)
+
+        try:
+            _, ranking_df = select_best_spot_target(
+                spot_df,
+                region=config.region,
+                risk_weight=config.spot_risk_weight,
+                manual_on_demand_override=manual_od,
+            )
+            ranking_rows = ranking_df.to_dict(orient="records")
+        except ValueError:
+            ranking_rows = []
+    else:
+        tail = history.iloc[-min(len(history), 168) :]
+        last_spot = float(tail["spot_price_avg"].median())
+        if "spot_price_max" in tail.columns:
+            spot_p95 = float(tail["spot_price_max"].quantile(0.95))
+        spot_fc_result = forecast_spot_prices(history, horizon=config.forecast_horizon_hours)
+
+    if config.on_demand_price_per_hour is None:
+        od_q = resolve_on_demand_price(config.instance_type, region=config.region)
+        config.on_demand_price_per_hour = od_q.price_per_hour
+        config.on_demand_source = od_q.source
+
+    schedule = build_schedule_from_forecast(
+        point_forecast,
+        conf_int,
+        last_spot_price=last_spot,
+        config=config,
+        spot_p95_price=spot_p95,
+        spot_risk_adjusted_price=spot_risk_adj,
+        selected_instance_type=selected_itype,
+        selected_az=selected_az,
+        spot_price_forecast=(
+            spot_fc_result.p50
+            if spot_fc_result and spot_fc_result.method == "xgboost_quantile"
+            else None
+        ),
+        spot_p95_forecast=(
+            spot_fc_result.p95
+            if spot_fc_result and spot_fc_result.method == "xgboost_quantile"
+            else None
+        ),
+        spot_forecast_method=(
+            spot_fc_result.method if spot_fc_result else "trailing_quantile"
+        ),
+    )
+    priced = price_schedule(schedule, config)
+    summary = summarize_savings(priced)
+    summary["burst_headroom_pct"] = round(float(config.burst_headroom_pct), 2)
+    summary["champion_version"] = champ_entry.version_id
+    summary["champion_model_type"] = champ_entry.model_type
+    summary["cutoff_price_threshold"] = round(
+        float(config.on_demand_price_per_hour or 0.0) * (1.0 - config.min_spot_discount_pct),
+        5,
+    )
+    if isinstance(champ_artifact, dict) and "order" in champ_artifact:
+        summary["model_spec_label"] = (
+            f"SARIMAX{tuple(champ_artifact['order'])}x{tuple(champ_artifact['seasonal_order'])}"
+        )
+    else:
+        summary["model_spec_label"] = f"{champ_entry.model_type.upper()} ({champ_entry.version_id})"
+    if spot_fc_result is not None:
+        summary["spot_cv_mae_model"] = spot_fc_result.cv_mae_model
+        summary["spot_cv_mae_baseline"] = spot_fc_result.cv_mae_baseline
+        summary["spot_cv_p95_coverage"] = spot_fc_result.cv_p95_coverage
+
+    tail_hist = history.iloc[-min(len(history), 48) :]
+    observed_tail = [
+        {
+            "timestamp": ts.isoformat(),
+            "cpu_avg": round(float(row["cpu_avg"]), 2),
+            "cpu_max": round(float(row["cpu_max"]), 2),
+            "spot_price_avg": round(float(row["spot_price_avg"]), 5),
+        }
+        for ts, row in tail_hist.iterrows()
+    ]
+
+    schedule_rows = []
+    for ts, row in priced.iterrows():
+        schedule_rows.append(
+            {
+                "timestamp": ts.isoformat(),
+                "cpu_forecast": round(float(row["cpu_forecast"]), 2),
+                "cpu_lower": round(float(row["cpu_lower"]), 2),
+                "cpu_upper": round(float(row["cpu_upper"]), 2),
+                "cpu_with_burst": round(
+                    min(100.0, float(row["cpu_forecast"]) + float(config.burst_headroom_pct)),
+                    2,
+                ),
+                "on_demand_count": int(row["on_demand_count"]),
+                "spot_count": int(row["spot_count"]),
+                "total_instances": int(row["total_instances"]),
+                "instance_type": str(row["instance_type"]),
+                "availability_zone": str(row["availability_zone"]),
+                "spot_price_assumed": round(float(row["spot_price_assumed"]), 5),
+                "spot_price_p95": round(float(row["spot_price_p95"]), 5),
+                "spot_price_risk_adjusted": round(float(row["spot_price_risk_adjusted"]), 5),
+                "on_demand_price_per_hour": round(float(row["on_demand_price_per_hour"]), 4),
+                "on_demand_cost": round(float(row["on_demand_cost"]), 4),
+                "spot_cost": round(float(row["spot_cost"]), 4),
+                "optimized_total_cost": round(float(row["optimized_total_cost"]), 4),
+                "p95_spike_total_cost": round(float(row["p95_spike_total_cost"]), 4),
+                "naive_all_on_demand_cost": round(float(row["naive_all_on_demand_cost"]), 4),
+                "savings": round(float(row["savings"]), 4),
+                "allocation_mode": str(row["allocation_mode"]),
+                "spot_forecast_method": str(row["spot_forecast_method"]),
+            }
+        )
+
+    return {
+        "summary": summary,
+        "freshness": {
+            "is_fresh": bool(fresh.is_fresh),
+            "age_hours": round(float(fresh.age_hours), 2),
+            "last_timestamp": str(fresh.last_timestamp),
+            "message": fresh.message,
+        },
+        "observed_tail": observed_tail,
+        "schedule": schedule_rows,
+        "spot_ranking": ranking_rows,
+    }
+
+
+@app.get("/api/tracking")
+def get_tracking() -> dict[str, Any]:
+    if not PREDICTIONS_DIR.exists():
+        return {"runs": [], "points": [], "summary": {"total_runs": 0, "evaluated_hours": 0, "rolling_mae": None, "rolling_bias": None, "rolling_mape": None}}
+
+    frames: list[pd.DataFrame] = []
+    run_rows: list[dict[str, Any]] = []
+    for fpath in sorted(PREDICTIONS_DIR.glob("forecast_*.csv")):
+        try:
+            df = pd.read_csv(fpath)
+        except Exception:
+            continue
+        if df.empty or "target_timestamp" not in df.columns:
+            continue
+        df["source_file"] = fpath.name
+        df["target_timestamp"] = pd.to_datetime(df["target_timestamp"], utc=True)
+        frames.append(df)
+
+        if {"actual_value", "absolute_error"}.issubset(df.columns):
+            evaluated = df.dropna(subset=["actual_value", "absolute_error"])
+        else:
+            evaluated = pd.DataFrame()
+        bias = (
+            round(float((evaluated["actual_value"] - evaluated["predicted_value"]).mean()), 3)
+            if not evaluated.empty
+            else None
+        )
+        run_rows.append(
+            {
+                "forecast_file": fpath.name,
+                "total_hours": int(len(df)),
+                "backfilled_hours": int(len(evaluated)),
+                "mae": round(float(evaluated["absolute_error"].mean()), 3) if not evaluated.empty else None,
+                "bias": bias,
+                "mape_pct": (
+                    round(float(evaluated["percentage_error"].mean()), 2)
+                    if not evaluated.empty and "percentage_error" in evaluated.columns and evaluated["percentage_error"].notna().any()
+                    else None
+                ),
+            }
+        )
+
+    if not frames:
+        return {"runs": run_rows, "points": [], "summary": {"total_runs": len(run_rows), "evaluated_hours": 0, "rolling_mae": None, "rolling_bias": None, "rolling_mape": None}}
+
+    all_preds = pd.concat(frames, ignore_index=True)
+    if {"actual_value", "absolute_error"}.issubset(all_preds.columns):
+        eval_df = all_preds.dropna(subset=["actual_value", "absolute_error"]).sort_values("target_timestamp")
+    else:
+        eval_df = pd.DataFrame()
+
+    points = []
+    if not eval_df.empty:
+        for _, row in eval_df.iterrows():
+            actual_v = float(row["actual_value"])
+            pred_v = float(row["predicted_value"])
+            points.append(
+                {
+                    "timestamp": pd.to_datetime(row["target_timestamp"], utc=True).isoformat(),
+                    "actual": round(actual_v, 2),
+                    "predicted": round(pred_v, 2),
+                    "residual": round(actual_v - pred_v, 2),
+                    "abs_error": round(float(row["absolute_error"]), 2),
+                    "source_file": str(row["source_file"]),
+                }
+            )
+        residuals = eval_df["actual_value"].astype(float) - eval_df["predicted_value"].astype(float)
+        rolling_mae = round(float(eval_df["absolute_error"].mean()), 3)
+        rolling_bias = round(float(residuals.mean()), 3)
+        rolling_mape = (
+            round(float(eval_df["percentage_error"].mean()), 2)
+            if "percentage_error" in eval_df.columns and eval_df["percentage_error"].notna().any()
+            else None
+        )
+    else:
+        rolling_mae = None
+        rolling_bias = None
+        rolling_mape = None
+
+    return {
+        "runs": run_rows,
+        "points": points,
+        "summary": {
+            "total_runs": len(run_rows),
+            "evaluated_hours": len(points),
+            "rolling_mae": rolling_mae,
+            "rolling_bias": rolling_bias,
+            "rolling_mape": rolling_mape,
+        },
+    }
+
+
+@app.get("/api/mlops")
+def get_mlops() -> dict[str, Any]:
+    if not DEFAULT_MODEL_PATH.exists():
+        raise HTTPException(status_code=404, detail=f"Production model missing at {DEFAULT_MODEL_PATH}")
+
+    init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
+    manifest = load_registry_manifest(REGISTRY_DIR)
+    active_vid = manifest.get("active_champion_version", "unknown")
+    versions = list_registry_versions(REGISTRY_DIR)
+    history_events = list(reversed(manifest.get("history", [])))
+
+    version_rows = [
+        {
+            "version_id": v.version_id,
+            "model_type": v.model_type,
+            "status": v.status,
+            "artifact_sha256": v.artifact_sha256,
+            "created_at": v.created_at,
+            "mlflow_run_id": v.mlflow_run_id,
+            "cv_mae": _clean_float(v.metrics.get("cv_mae")),
+            "cv_rmse": _clean_float(v.metrics.get("cv_rmse")),
+            "test_mae": _clean_float(v.metrics.get("test_mae")),
+            "test_rmse": _clean_float(v.metrics.get("test_rmse")),
+            "notes": (
+                "; ".join(v.metadata.get("rejection_reasons", []))
+                if v.status == "rejected"
+                else str(v.metadata.get("trigger_reason", ""))
+            ),
+        }
+        for v in versions
+    ]
+
+    drift_dict = None
+    if DEFAULT_CSV_PATH.exists():
+        hist_df = load_history(DEFAULT_CSV_PATH).reset_index()
+        drift_dict = evaluate_drift(hist_df, predictions_dir=PREDICTIONS_DIR).to_dict()
+
+    ml_runs: list[dict[str, Any]] = []
+    if MLRUNS_DIR.exists():
+        try:
+            for r in list_tracked_runs(tracking_dir=MLRUNS_DIR, max_results=20):
+                ml_runs.append(
+                    {
+                        "run_id": r["run_id"],
+                        "run_name": r["run_name"],
+                        "model_type": r["params"].get("model_type"),
+                        "role": r["tags"].get("role"),
+                        "cv_mae": _clean_float(r["metrics"].get("cv_mae")),
+                        "test_mae": _clean_float(r["metrics"].get("test_mae")),
+                        "naive_cv_mae": _clean_float(r["metrics"].get("naive_cv_mae")),
+                        "status": r["status"],
+                    }
+                )
+        except Exception as exc:
+            log.warning("Could not list MLflow runs: %s", exc)
+
+    return {
+        "active_champion_version": active_vid,
+        "versions": version_rows,
+        "history": history_events,
+        "drift": drift_dict,
+        "mlflow_runs": ml_runs,
+    }
+
+
+@app.post("/api/mlops/retrain")
+def post_mlops_retrain(req: RetrainRequest) -> dict[str, Any]:
+    history, _, _ = _ensure_history_and_champion()
+    raw_df = history.reset_index()
+    cfg = PromotionGateConfig(n_folds=req.n_folds, sarimax_maxiter=req.sarimax_maxiter)
+    report = retrain_and_evaluate(
+        raw_df,
+        gate_cfg=cfg,
+        registry_dir=REGISTRY_DIR,
+        tracking_dir=MLRUNS_DIR,
+        seed_model_path=DEFAULT_MODEL_PATH,
+        trigger_reason=req.reason,
+    )
+    return {
+        "status": report.status,
+        "champion_before": report.champion_before,
+        "champion_after": report.champion_after,
+        "promoted_version": report.promoted_version,
+        "error": report.error,
+        "evaluations": [
+            {
+                "model_type": ev.model_type,
+                "cv_mae": ev.cv_mae,
+                "cv_rmse": ev.cv_rmse,
+                "test_mae": ev.test_mae,
+                "naive_cv_mae": ev.naive_cv_mae,
+                "converged": ev.converged,
+                "passed_gates": ev.passed_gates,
+                "rejection_reasons": ev.rejection_reasons,
+                "version_id": ev.registered_version.version_id if ev.registered_version else None,
+            }
+            for ev in report.evaluations
+        ],
+    }
+
+
+@app.post("/api/mlops/rollback")
+def post_mlops_rollback(req: RollbackRequest) -> dict[str, Any]:
+    init_registry(registry_dir=REGISTRY_DIR, seed_model_path=DEFAULT_MODEL_PATH)
+    try:
+        restored = rollback_champion(
+            target_version=req.version_id,
+            reason=req.reason,
+            registry_dir=REGISTRY_DIR,
+        )
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "restored_version": restored.version_id,
+        "model_type": restored.model_type,
+        "status": restored.status,
+    }
+
+
+@app.get("/api/governance")
+def get_governance() -> dict[str, Any]:
+    history, _, _ = _ensure_history_and_champion()
+    raw_df = history.reset_index()
+    contract_result = validate_contract(raw_df)
+
+    cpu_src = SourceKind.MOCK_SIMULATED.value
+    spot_src = SourceKind.MOCK_SIMULATED.value
+    if DEFAULT_PROVENANCE_PATH.exists():
+        prov = DataProvenance.load(DEFAULT_PROVENANCE_PATH)
+        cpu_src = prov.cpu_source.value
+        spot_src = prov.spot_source.value
+
+    schema_rows = [
+        {
+            "column": item.name,
+            "dtype": item.dtype,
+            "forecast_availability": item.availability.value.upper(),
+            "min": item.min_value,
+            "max": item.max_value,
+            "notes": item.reason,
+        }
+        for item in CONTRACT.values()
+    ]
+
+    return {
+        "passed": bool(contract_result.passed),
+        "errors": list(contract_result.errors),
+        "observations": int(len(raw_df)),
+        "known_columns": sum(1 for item in CONTRACT.values() if item.availability.value == "known"),
+        "guarded_columns": sum(1 for item in CONTRACT.values() if item.availability.value == "unknown"),
+        "provenance": [
+            {"component": "CPU Utilization", "source": cpu_src, "simulated": True},
+            {"component": "Spot Pricing", "source": spot_src, "simulated": True},
+            {
+                "component": "On-Demand Catalog",
+                "source": SourceKind.STATIC_CATALOG_ESTIMATE.value,
+                "simulated": True,
+            },
+        ],
+        "schema": schema_rows,
+    }
+
+
+@app.post("/api/ingest/mock")
+def post_ingest_mock(req: IngestMockRequest) -> dict[str, Any]:
+    run_ingestion(
+        asg_name="my-production-asg",
+        instance_types=["c5.xlarge", "m5.xlarge"],
+        availability_zones=["us-east-1a", "us-east-1b"],
+        lookback_days=req.lookback_days,
+        mock=True,
+        output_path=DEFAULT_CSV_PATH,
+    )
+    hist = load_history(DEFAULT_CSV_PATH)
+    fresh = check_freshness(hist.reset_index(), max_age_hours=6.0)
+    return {
+        "rows": int(len(hist)),
+        "last_timestamp": str(fresh.last_timestamp),
+        "is_fresh": bool(fresh.is_fresh),
+        "age_hours": round(float(fresh.age_hours), 2),
+    }
+
+
+# Serve built React SPA when `frontend/dist` exists (production / Docker mode)
+if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        candidate = FRONTEND_DIST_DIR / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST_DIR / "index.html")

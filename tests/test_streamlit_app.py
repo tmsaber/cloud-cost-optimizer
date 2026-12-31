@@ -34,6 +34,8 @@ def test_streamlit_dashboard_renders_without_errors():
     assert "MLOps Lifecycle" in [t.label for t in at.tabs]
     assert any(m.label == "Active Champion" for m in at.metric)
     assert any(m.label == "Drift Status" for m in at.metric)
+    assert any(m.label == "Spot Forecaster" for m in at.metric)
+    assert any(m.label == "Contract Status" for m in at.metric)
 
 
 def test_streamlit_dashboard_shows_stale_banner(tmp_path):

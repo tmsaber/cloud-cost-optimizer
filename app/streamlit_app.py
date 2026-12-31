@@ -1,21 +1,25 @@
 """
 streamlit_app.py
 
-Interactive operational dashboard for the Dynamic Energy & Cloud Cost Optimizer.
+Operational FinOps & MLOps dashboard for the Dynamic Energy & Cloud Cost Optimizer.
 
 Tabs:
-  1. Forecast & Schedule: 24h CPU forecast, risk-aware On-Demand vs Spot
-     provisioning schedule, p95 Cost-at-Risk, and interruption fallback cost.
-  2. Spot Placement & Risk: Per-(instance_type, availability_zone) Spot price
-     ranking, spike rate, and risk-adjusted discount vs On-Demand.
-  3. Model Tracking: Backfilled actuals vs predicted CPU% and rolling MAE/MAPE.
-  4. MLOps Lifecycle: Active champion, version registry, promotion/rejection
-     decisions, latest MLflow experiment runs, retraining status, and rollback info.
-  5. Data Contract & Governance: Live contract validation and provenance status.
+  1. Forecast & Schedule: 24h CPU forecast, burst headroom & utilization ceiling,
+     On-Demand vs Spot provisioning schedule, cost envelope, and CSV export.
+  2. Spot Placement & Risk: Hourly quantile Spot price/spike forecast, economic cutoff
+     threshold, and per-(instance_type, availability_zone) candidate comparison.
+  3. Model Tracking: Backfilled actuals vs predicted CPU%, hourly residual diagnostics,
+     and per-run error breakdown.
+  4. MLOps Lifecycle: Active champion, version registry, promotion/rejection audit log,
+     KS/PSI & residual drift telemetry, and local MLflow experiment runs.
+  5. Data Contract & Governance: Live contract validation, forecast-time leakage firewall,
+     and explicit simulation vs live AWS provenance audit.
 
 Run with:
     streamlit run app/streamlit_app.py
 """
+
+from __future__ import annotations
 
 import pathlib
 import sys
@@ -54,6 +58,7 @@ from src.mlops.registry import (  # noqa: E402
     load_manifest as load_registry_manifest,
 )
 from src.mlops.tracking import DEFAULT_MLRUNS_DIR, list_tracked_runs  # noqa: E402
+from src.models.spot_forecaster import SpotForecastResult, forecast_spot_prices  # noqa: E402
 from src.pricing.aws_pricing import (  # noqa: E402
     resolve_on_demand_price,
     supported_instance_types,
@@ -64,7 +69,129 @@ DEFAULT_CSV_PATH = str(PROJECT_ROOT / "data" / "processed" / "cloud_metrics_hour
 DEFAULT_MODEL_PATH = str(_DEFAULT_MODEL_PATH)
 PREDICTIONS_DIR = PROJECT_ROOT / "data" / "predictions"
 
-st.set_page_config(page_title="Cloud Cost Optimizer", layout="wide")
+# Accessible, colorblind-friendly FinOps chart palette
+PALETTE = {
+    "actual": "#1E293B",      # Slate 800
+    "forecast": "#2563EB",    # Blue 600
+    "ci_fill": "rgba(37, 99, 235, 0.14)",
+    "ceiling": "#DC2626",     # Red 600
+    "on_demand": "#2563EB",   # Blue 600
+    "spot": "#D97706",        # Amber 600
+    "optimized": "#0D9488",   # Teal 600
+    "savings_fill": "rgba(13, 148, 136, 0.12)",
+    "p95": "#DC2626",         # Red 600
+    "muted": "#64748B",       # Slate 500
+    "grid": "#E2E8F0",        # Slate 200
+}
+
+st.set_page_config(
+    page_title="Cloud Cost Optimizer",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+def _inject_custom_css() -> None:
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            padding-top: 1.5rem;
+            padding-bottom: 2.5rem;
+        }
+        [data-testid="stSidebar"] {
+            border-right: 1px solid #E2E8F0;
+        }
+        [data-testid="stMetric"] {
+            background-color: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 0.85rem 1rem;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+        [data-testid="stMetricLabel"] {
+            color: #475569;
+            font-weight: 600;
+            font-size: 0.82rem;
+        }
+        [data-testid="stMetricValue"] {
+            color: #0F172A;
+            font-weight: 700;
+        }
+        [data-testid="stMetricDelta"] {
+            color: #0F766E !important;
+            font-weight: 600;
+        }
+        [data-testid="stMetricDelta"] svg {
+            fill: #0F766E !important;
+        }
+        code {
+            color: #0F172A !important;
+            background-color: #E2E8F0 !important;
+            padding: 0.1rem 0.35rem;
+            border-radius: 4px;
+            font-weight: 600;
+        }
+        [data-testid="stAlert"] p, [data-testid="stAlert"] strong {
+            color: #0F172A !important;
+        }
+        [data-testid="stCaptionContainer"] p,
+        [data-testid="stCaptionContainer"] strong {
+            color: #475569 !important;
+        }
+        [data-testid="stAppViewContainer"] h2 {
+            font-size: 1.18rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin-top: 0.75rem;
+            margin-bottom: 0.4rem;
+        }
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.35rem;
+            border-bottom: 1px solid #E2E8F0;
+            padding-bottom: 0.25rem;
+        }
+        .stTabs [data-baseweb="tab"] {
+            border-radius: 6px 6px 0 0;
+            padding: 0.5rem 0.9rem;
+            font-weight: 600;
+            color: #334155;
+        }
+        .stTabs [aria-selected="true"] {
+            color: #1D4ED8;
+            background-color: #EFF6FF;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _style_plotly(fig: go.Figure, yaxis_title: str, height: int = 340) -> go.Figure:
+    fig.update_layout(
+        template="plotly_white",
+        height=height,
+        margin=dict(l=12, r=12, t=36, b=16),
+        yaxis_title=yaxis_title,
+        hovermode="x unified",
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        font=dict(color="#0F172A", size=12),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(255,255,255,0.8)",
+        ),
+        xaxis=dict(showgrid=False, linecolor="#CBD5E1"),
+        yaxis=dict(gridcolor=PALETTE["grid"], zerolinecolor="#CBD5E1"),
+    )
+    return fig
+
+
+_inject_custom_css()
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +241,10 @@ def _run_pipeline(
         cfg_kwargs["on_demand_source"] = SourceKind(cfg_kwargs["on_demand_source"])
 
     config = OptimizerConfig(**cfg_kwargs)
+    if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
+        config.burst_headroom_pct = estimate_burst_headroom_pct(history)
+
+    spot_fc_result: SpotForecastResult | None = None
     use_registry_champion = (
         pathlib.Path(model_path).resolve() == _DEFAULT_MODEL_PATH.resolve()
         and (DEFAULT_REGISTRY_DIR / "registry.json").exists()
@@ -128,8 +259,6 @@ def _run_pipeline(
             metrics=champ_entry.metrics,
             allow_persisted_spot=config.allow_persisted_spot_exog,
         )
-        if config.burst_headroom_enabled and config.burst_headroom_pct == 0.0:
-            config.burst_headroom_pct = estimate_burst_headroom_pct(history)
         selected_itype = None
         selected_az = None
         spot_p95 = None
@@ -156,13 +285,26 @@ def _run_pipeline(
                 config.on_demand_price_per_hour = best_t.on_demand_price
                 config.on_demand_source = best_t.on_demand_source
                 config.spot_source = best_t.spot_source
+                target_hist = spot_df[
+                    (spot_df["instance_type"] == best_t.instance_type)
+                    & (spot_df["availability_zone"] == best_t.availability_zone)
+                ]
+                spot_fc_result = forecast_spot_prices(
+                    target_hist, horizon=config.forecast_horizon_hours
+                )
             except ValueError:
                 last_spot = float(history["spot_price_avg"].iloc[-168:].median())
+                spot_fc_result = forecast_spot_prices(
+                    history, horizon=config.forecast_horizon_hours
+                )
         else:
             tail = history.iloc[-min(len(history), 168) :]
             last_spot = float(tail["spot_price_avg"].median())
             if "spot_price_max" in tail.columns:
                 spot_p95 = float(tail["spot_price_max"].quantile(0.95))
+            spot_fc_result = forecast_spot_prices(
+                history, horizon=config.forecast_horizon_hours
+            )
 
         schedule = build_schedule_from_forecast(
             point_forecast,
@@ -173,6 +315,19 @@ def _run_pipeline(
             spot_risk_adjusted_price=spot_risk_adj,
             selected_instance_type=selected_itype,
             selected_az=selected_az,
+            spot_price_forecast=(
+                spot_fc_result.p50
+                if spot_fc_result and spot_fc_result.method == "xgboost_quantile"
+                else None
+            ),
+            spot_p95_forecast=(
+                spot_fc_result.p95
+                if spot_fc_result and spot_fc_result.method == "xgboost_quantile"
+                else None
+            ),
+            spot_forecast_method=(
+                spot_fc_result.method if spot_fc_result else "trailing_quantile"
+            ),
         )
         schedule["champion_version"] = champ_entry.version_id
     else:
@@ -187,6 +342,11 @@ def _run_pipeline(
 
     priced = price_schedule(schedule, config)
     summary = summarize_savings(priced)
+    summary["burst_headroom_pct"] = config.burst_headroom_pct
+    if spot_fc_result is not None:
+        summary["spot_cv_mae_model"] = spot_fc_result.cv_mae_model
+        summary["spot_cv_mae_baseline"] = spot_fc_result.cv_mae_baseline
+        summary["spot_cv_p95_coverage"] = spot_fc_result.cv_p95_coverage
 
     ranking_df = pd.DataFrame()
     if spot_df is not None and not spot_df.empty:
@@ -218,12 +378,18 @@ def _load_tracking_frames(predictions_dir: pathlib.Path) -> tuple[pd.DataFrame, 
         frames.append(df)
 
         evaluated = df.dropna(subset=["actual_value", "absolute_error"])
+        bias = (
+            round(float((evaluated["actual_value"] - evaluated["predicted_value"]).mean()), 3)
+            if not evaluated.empty
+            else None
+        )
         run_rows.append(
             {
                 "forecast_file": fpath.name,
                 "total_hours": len(df),
                 "backfilled_hours": len(evaluated),
                 "mae": round(float(evaluated["absolute_error"].mean()), 3) if not evaluated.empty else None,
+                "bias": bias,
                 "mape_pct": round(float(evaluated["percentage_error"].mean()), 2)
                 if not evaluated.empty and evaluated["percentage_error"].notna().any()
                 else None,
@@ -238,7 +404,10 @@ def _load_tracking_frames(predictions_dir: pathlib.Path) -> tuple[pd.DataFrame, 
 # --------------------------------------------------------------------------- #
 # Sidebar — Fleet, pricing & risk guardrails
 # --------------------------------------------------------------------------- #
-st.sidebar.header("Fleet & Pricing Configuration")
+st.sidebar.header("FinOps Controls")
+st.sidebar.caption("Simulation & guardrail parameters (live AWS disabled).")
+
+st.sidebar.subheader("1. Region & Compute")
 regions = supported_regions()
 region = st.sidebar.selectbox(
     "AWS Region",
@@ -279,6 +448,7 @@ else:
         f"(`{catalog_quote.source.value}`)"
     )
 
+st.sidebar.subheader("2. Capacity & Target")
 current_fleet_size = st.sidebar.number_input(
     "Current fleet size (instances)",
     min_value=1,
@@ -295,7 +465,7 @@ target_utilization = st.sidebar.slider(
     key="target_utilization",
 )
 
-with st.sidebar.expander("Sizing & Spot Risk Guardrails", expanded=False):
+with st.sidebar.expander("3. Sizing & Spot Risk Guardrails", expanded=False):
     baseline_mode_label = st.radio(
         "On-Demand floor sizing mode",
         options=[
@@ -322,9 +492,9 @@ with st.sidebar.expander("Sizing & Spot Risk Guardrails", expanded=False):
 
 baseline_mode = "lower" if baseline_mode_label.startswith("95%") else "point"
 
-st.sidebar.divider()
-csv_path = st.sidebar.text_input("Hourly metrics CSV path", value=DEFAULT_CSV_PATH, key="csv_path")
-model_path = st.sidebar.text_input("Trained model path", value=DEFAULT_MODEL_PATH, key="model_path")
+with st.sidebar.expander("4. Local Data & Model Paths", expanded=False):
+    csv_path = st.text_input("Hourly metrics CSV path", value=DEFAULT_CSV_PATH, key="csv_path")
+    model_path = st.text_input("Trained model path", value=DEFAULT_MODEL_PATH, key="model_path")
 
 
 # --------------------------------------------------------------------------- #
@@ -391,14 +561,15 @@ except Exception as e:
 # Header, Freshness & Explicit Provenance Banner
 # --------------------------------------------------------------------------- #
 freshness = check_freshness(history, max_age_hours=6.0)
+champion_tag = str(priced["champion_version"].iloc[0]) if "champion_version" in priced.columns else "v0001"
 
 st.title("Dynamic Energy & Cloud Cost Optimizer")
 st.caption(
     f"Data as of {freshness.last_timestamp}  |  "
     f"Target: {summary['selected_instance_type']} ({summary['selected_availability_zone']})  |  "
-    f"Model: SARIMAX{spec['order']}x{spec['seasonal_order']}  |  "
-    f"Exogenous: {', '.join(spec['exog_columns'])}  |  "
-    f"Floor mode: `{baseline_mode}`"
+    f"Champion: `{champion_tag}` ({spec['order']}x{spec['seasonal_order']})  |  "
+    f"Spot forecast: `{summary['spot_forecast_method']}`  |  "
+    f"Floor: `{baseline_mode}`"
 )
 
 if summary["is_simulated"]:
@@ -456,10 +627,15 @@ with tab_schedule:
     r1.metric("p95 spike Cost-at-Risk", f"${summary['p95_spike_total_cost']:.2f}")
     r2.metric("100% Spot interruption fallback", f"${summary['interruption_fallback_total_cost']:.2f}")
     r3.metric("Risk-adjusted savings", f"${summary['risk_adjusted_savings']:.2f}")
-    r4.metric("Economic cutoff hours", f"{summary['economic_cutoff_hours']} / {summary['horizon_hours']}")
+    r4.metric(
+        "Economic cutoff hours",
+        f"{summary['economic_cutoff_hours']} / {summary['horizon_hours']}",
+        delta=f"Burst headroom +{summary.get('burst_headroom_pct', 0.0):.1f}%",
+    )
 
-    st.subheader("24-Hour CPU Forecast")
+    st.header("24-Hour CPU Demand Forecast & Sizing Ceiling")
     context = history["cpu_avg"].iloc[-24 * 2 :]
+    burst_offset = float(summary.get("burst_headroom_pct", 0.0))
 
     fig_forecast = go.Figure()
     fig_forecast.add_trace(
@@ -467,8 +643,8 @@ with tab_schedule:
             x=context.index,
             y=context.values,
             mode="lines",
-            name="Actual (last 48h)",
-            line=dict(color="steelblue"),
+            name="Observed CPU (last 48h)",
+            line=dict(color=PALETTE["actual"], width=2),
         )
     )
     fig_forecast.add_trace(
@@ -488,82 +664,112 @@ with tab_schedule:
             mode="lines",
             line=dict(width=0),
             fill="tonexty",
-            fillcolor="rgba(220,20,60,0.15)",
-            name="95% CI",
+            fillcolor=PALETTE["ci_fill"],
+            name="95% Confidence Band",
         )
     )
     fig_forecast.add_trace(
         go.Scatter(
             x=point_forecast.index,
             y=point_forecast.values,
-            mode="lines",
-            name="Forecast",
-            line=dict(color="firebrick", dash="dash"),
-        )
-    )
-    fig_forecast.update_layout(
-        height=360,
-        margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="CPU avg (%)",
-        legend=dict(orientation="h", y=1.1),
-    )
-    st.plotly_chart(fig_forecast, use_container_width=True)
-
-    st.subheader("Provisioning Schedule: On-Demand vs Spot")
-    fig_schedule = go.Figure()
-    fig_schedule.add_trace(
-        go.Bar(x=priced.index, y=priced["on_demand_count"], name="On-Demand", marker_color="steelblue")
-    )
-    fig_schedule.add_trace(
-        go.Bar(x=priced.index, y=priced["spot_count"], name="Spot", marker_color="darkorange")
-    )
-    fig_schedule.update_layout(
-        barmode="stack",
-        height=320,
-        margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="Instance count",
-        legend=dict(orientation="h", y=1.1),
-    )
-    st.plotly_chart(fig_schedule, use_container_width=True)
-
-    st.subheader("Hourly Cost: Optimized vs p95 Spike vs All-On-Demand")
-    fig_cost = go.Figure()
-    fig_cost.add_trace(
-        go.Scatter(
-            x=priced.index,
-            y=priced["naive_all_on_demand_cost"],
             mode="lines+markers",
-            name="All On-Demand / Interruption Fallback",
-            line=dict(color="steelblue"),
+            name="Point Forecast",
+            line=dict(color=PALETTE["forecast"], width=2.5),
+            marker=dict(size=4),
         )
     )
-    fig_cost.add_trace(
-        go.Scatter(
-            x=priced.index,
-            y=priced["p95_spike_total_cost"],
-            mode="lines",
-            name="p95 Spot Spike Scenario",
-            line=dict(color="crimson", dash="dot"),
+    if burst_offset > 0:
+        fig_forecast.add_trace(
+            go.Scatter(
+                x=point_forecast.index,
+                y=(point_forecast + burst_offset).clip(upper=100.0).values,
+                mode="lines",
+                name=f"Forecast + Burst Headroom (+{burst_offset:.1f}%)",
+                line=dict(color=PALETTE["spot"], dash="dot", width=1.8),
+            )
         )
+    fig_forecast.add_hline(
+        y=float(target_utilization),
+        line_dash="dash",
+        line_color=PALETTE["ceiling"],
+        annotation_text=f"Target ceiling ({target_utilization}%)",
+        annotation_position="top left",
     )
-    fig_cost.add_trace(
-        go.Scatter(
-            x=priced.index,
-            y=priced["optimized_total_cost"],
-            mode="lines+markers",
-            name="Optimized (Expected)",
-            line=dict(color="darkorange"),
-        )
-    )
-    fig_cost.update_layout(
-        height=340,
-        margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="$ / hour",
-        legend=dict(orientation="h", y=1.1),
-    )
-    st.plotly_chart(fig_cost, use_container_width=True)
+    fig_forecast.update_yaxes(range=[0, 102])
+    st.plotly_chart(_style_plotly(fig_forecast, "CPU Utilization (%)", height=360), use_container_width=True)
 
-    with st.expander("View full 24-hour schedule table"):
+    c_left, c_right = st.columns(2)
+    with c_left:
+        st.header("Hourly Fleet Dispatch (On-Demand vs Spot)")
+        fig_schedule = go.Figure()
+        fig_schedule.add_trace(
+            go.Bar(
+                x=priced.index,
+                y=priced["on_demand_count"],
+                name="On-Demand Floor",
+                marker_color=PALETTE["on_demand"],
+            )
+        )
+        fig_schedule.add_trace(
+            go.Bar(
+                x=priced.index,
+                y=priced["spot_count"],
+                name="Spot Burst",
+                marker_color=PALETTE["spot"],
+            )
+        )
+        fig_schedule.update_layout(barmode="stack")
+        fig_schedule.add_hline(
+            y=int(min_instances),
+            line_dash="dot",
+            line_color=PALETTE["muted"],
+            annotation_text=f"Min ({min_instances})",
+        )
+        if max_instances_val > 0:
+            fig_schedule.add_hline(
+                y=int(max_instances_val),
+                line_dash="dash",
+                line_color=PALETTE["ceiling"],
+                annotation_text=f"Max ({max_instances_val})",
+            )
+        st.plotly_chart(_style_plotly(fig_schedule, "Instances", height=320), use_container_width=True)
+
+    with c_right:
+        st.header("Hourly Cost Envelope & Savings")
+        fig_cost = go.Figure()
+        fig_cost.add_trace(
+            go.Scatter(
+                x=priced.index,
+                y=priced["naive_all_on_demand_cost"],
+                mode="lines",
+                name="All On-Demand / Interruption Fallback",
+                line=dict(color=PALETTE["on_demand"], width=2),
+            )
+        )
+        fig_cost.add_trace(
+            go.Scatter(
+                x=priced.index,
+                y=priced["optimized_total_cost"],
+                mode="lines+markers",
+                name="Expected Optimized",
+                fill="tonexty",
+                fillcolor=PALETTE["savings_fill"],
+                line=dict(color=PALETTE["optimized"], width=2.5),
+                marker=dict(size=4),
+            )
+        )
+        fig_cost.add_trace(
+            go.Scatter(
+                x=priced.index,
+                y=priced["p95_spike_total_cost"],
+                mode="lines",
+                name="p95 Spot Spike Risk",
+                line=dict(color=PALETTE["p95"], dash="dot", width=1.8),
+            )
+        )
+        st.plotly_chart(_style_plotly(fig_cost, "$ / hour", height=320), use_container_width=True)
+
+    with st.expander("View 24-hour dispatch schedule table & export CSV"):
         display_cols = [
             "cpu_forecast",
             "cpu_lower",
@@ -581,9 +787,9 @@ with tab_schedule:
             "naive_all_on_demand_cost",
             "savings",
             "allocation_mode",
+            "spot_forecast_method",
         ]
         st.dataframe(priced[display_cols].round(4), use_container_width=True)
-
         csv_download = priced.to_csv().encode("utf-8")
         st.download_button(
             "Download schedule as CSV",
@@ -597,13 +803,114 @@ with tab_schedule:
 # Tab 2: Spot Placement & Risk
 # --------------------------------------------------------------------------- #
 with tab_spot:
-    st.subheader("Per-Instance-Type & Availability Zone Spot Ranking")
+    st.header("24-Hour Spot Price Forecast & Economic Cutoff")
+    od_rate_val = float(priced["on_demand_price_per_hour"].iloc[0])
+    cutoff_price = od_rate_val * (1.0 - float(min_spot_discount_pct) / 100.0)
+    spot_cv_model = summary.get("spot_cv_mae_model")
+    spot_cv_base = summary.get("spot_cv_mae_baseline")
+    spot_cov = summary.get("spot_cv_p95_coverage")
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric(
+        "Selected Target",
+        summary["selected_instance_type"],
+        delta=summary["selected_availability_zone"],
+    )
+    s2.metric(
+        "Spot Forecaster",
+        "XGB Quantile" if summary["spot_forecast_method"] == "xgboost_quantile" else "Trailing Fallback",
+        delta=summary["spot_forecast_method"],
+    )
+    s3.metric(
+        "Spot CV MAE vs Baseline",
+        f"${spot_cv_model:.4f}" if spot_cv_model is not None else "N/A",
+        delta=f"Base ${spot_cv_base:.4f}" if spot_cv_base is not None else "Short history fallback",
+    )
+    s4.metric(
+        "p95 Empirical Coverage",
+        f"{spot_cov * 100:.1f}%" if spot_cov is not None else "N/A",
+        delta=f"Cutoff ${cutoff_price:.4f}/hr",
+    )
+
+    fig_spot_fc = go.Figure()
+    fig_spot_fc.add_trace(
+        go.Scatter(
+            x=priced.index,
+            y=priced["spot_price_p95"],
+            mode="lines",
+            name="p95 Spike Envelope",
+            line=dict(color=PALETTE["p95"], dash="dot", width=1.8),
+        )
+    )
+    fig_spot_fc.add_trace(
+        go.Scatter(
+            x=priced.index,
+            y=priced["spot_price_risk_adjusted"],
+            mode="lines+markers",
+            name="Risk-Adjusted Spot Rate",
+            line=dict(color=PALETTE["spot"], width=2.4),
+            marker=dict(size=4),
+        )
+    )
+    fig_spot_fc.add_trace(
+        go.Scatter(
+            x=priced.index,
+            y=priced["spot_price_assumed"],
+            mode="lines",
+            name="Expected p50 Spot Rate",
+            line=dict(color=PALETTE["optimized"], width=2),
+        )
+    )
+    fig_spot_fc.add_hline(
+        y=cutoff_price,
+        line_dash="dash",
+        line_color=PALETTE["ceiling"],
+        annotation_text=f"Economic cutoff (${cutoff_price:.4f}/hr)",
+        annotation_position="top left",
+    )
+    st.plotly_chart(_style_plotly(fig_spot_fc, "Spot Price ($ / hr)", height=320), use_container_width=True)
+
+    st.header("Per-Instance-Type & Availability Zone Ranking")
     if ranking_df.empty:
         st.info(
             "No granular `data/processed/spot_prices_hourly.csv` found yet. "
             "Run `python src/ingest_aws_data.py --mock` to generate per-(instance_type, AZ) Spot metrics."
         )
     else:
+        labels = ranking_df["instance_type"] + " (" + ranking_df["availability_zone"] + ")"
+        fig_rank = go.Figure()
+        fig_rank.add_trace(
+            go.Bar(
+                y=labels,
+                x=ranking_df["spot_median"],
+                name="Spot Median",
+                orientation="h",
+                marker_color=PALETTE["optimized"],
+            )
+        )
+        fig_rank.add_trace(
+            go.Bar(
+                y=labels,
+                x=ranking_df["risk_adjusted_spot_price"],
+                name="Risk-Adjusted Spot",
+                orientation="h",
+                marker_color=PALETTE["spot"],
+            )
+        )
+        fig_rank.add_trace(
+            go.Bar(
+                y=labels,
+                x=ranking_df["spot_p95"],
+                name="p95 Spike",
+                orientation="h",
+                marker_color=PALETTE["p95"],
+            )
+        )
+        fig_rank.update_layout(barmode="group")
+        _style_plotly(fig_rank, "", height=290)
+        fig_rank.update_xaxes(title_text="$ / hour", showgrid=True, gridcolor=PALETTE["grid"])
+        fig_rank.update_yaxes(showgrid=False)
+        st.plotly_chart(fig_rank, use_container_width=True)
         st.dataframe(ranking_df, use_container_width=True)
         st.caption(
             "Candidates are ranked by risk-adjusted Spot discount vs. regional On-Demand "
@@ -620,15 +927,23 @@ with tab_tracking:
         st.info("No prediction logs found in `data/predictions/` yet. Run `python -m src.pipeline.daily_pipeline`.")
     else:
         eval_df = all_preds.dropna(subset=["actual_value", "absolute_error"]).sort_values("target_timestamp")
-        t1, t2, t3 = st.columns(3)
+        t1, t2, t3, t4 = st.columns(4)
         t1.metric("Forecast runs logged", len(runs_df))
         t2.metric("Backfilled hours evaluated", len(eval_df))
         if not eval_df.empty:
+            residuals = eval_df["actual_value"] - eval_df["predicted_value"]
             t3.metric(
                 "Rolling MAE",
                 f"{eval_df['absolute_error'].mean():.2f}%",
                 delta=f"MAPE {eval_df['percentage_error'].mean():.1f}%",
             )
+            t4.metric(
+                "Rolling Bias",
+                f"{residuals.mean():+.2f}%",
+                delta="Actual - Predicted",
+            )
+
+            st.header("Backfilled Actuals vs Predicted CPU")
             fig_eval = go.Figure()
             fig_eval.add_trace(
                 go.Scatter(
@@ -636,7 +951,8 @@ with tab_tracking:
                     y=eval_df["actual_value"],
                     mode="lines+markers",
                     name="Actual CPU (%)",
-                    line=dict(color="steelblue"),
+                    line=dict(color=PALETTE["actual"], width=2),
+                    marker=dict(size=4),
                 )
             )
             fig_eval.add_trace(
@@ -645,24 +961,34 @@ with tab_tracking:
                     y=eval_df["predicted_value"],
                     mode="lines+markers",
                     name="Predicted CPU (%)",
-                    line=dict(color="firebrick", dash="dash"),
+                    line=dict(color=PALETTE["forecast"], dash="dash", width=2),
+                    marker=dict(size=4),
                 )
             )
-            fig_eval.update_layout(
-                height=340,
-                margin=dict(l=10, r=10, t=30, b=10),
-                yaxis_title="CPU avg (%)",
-                legend=dict(orientation="h", y=1.1),
+            st.plotly_chart(_style_plotly(fig_eval, "CPU avg (%)", height=330), use_container_width=True)
+
+            st.header("Signed Forecast Residuals Over Time")
+            bar_colors = [PALETTE["optimized"] if v >= 0 else PALETTE["p95"] for v in residuals]
+            fig_res = go.Figure()
+            fig_res.add_trace(
+                go.Bar(
+                    x=eval_df["target_timestamp"],
+                    y=residuals,
+                    name="Residual (Actual - Pred)",
+                    marker_color=bar_colors,
+                )
             )
-            st.plotly_chart(fig_eval, use_container_width=True)
+            fig_res.add_hline(y=0.0, line_color=PALETTE["muted"], line_width=1)
+            st.plotly_chart(_style_plotly(fig_res, "Error (% pts)", height=260), use_container_width=True)
         else:
             t3.metric("Rolling MAE", "N/A")
+            t4.metric("Rolling Bias", "N/A")
             st.info(
                 "Prediction files exist, but no target timestamps overlap with observed history yet. "
                 "Run `daily_pipeline.py` once new hours arrive to backfill actuals."
             )
 
-        st.subheader("Logged Forecast Runs")
+        st.header("Logged Forecast Runs")
         st.dataframe(runs_df, use_container_width=True)
 
 
@@ -670,7 +996,7 @@ with tab_tracking:
 # Tab 4: MLOps Lifecycle & Experiment Observability
 # --------------------------------------------------------------------------- #
 with tab_lifecycle:
-    st.subheader("Active Champion & Model Registry")
+    st.header("Active Champion & Model Registry")
     reg_manifest_path = DEFAULT_REGISTRY_DIR / "registry.json"
     if not reg_manifest_path.exists():
         st.info(
@@ -731,7 +1057,8 @@ with tab_lifecycle:
             }
             for v in versions
         ]
-        st.dataframe(pd.DataFrame(version_rows), use_container_width=True)
+        ver_df = pd.DataFrame(version_rows)
+        st.dataframe(ver_df, use_container_width=True)
 
         if rollback_events:
             st.warning(
@@ -740,11 +1067,11 @@ with tab_lifecycle:
                 f"{rollback_events[-1].get('reason', '')}"
             )
 
-        st.subheader("Promotion, Rejection & Rollback Audit Log")
-        st.dataframe(pd.DataFrame(list(reversed(history_events))), use_container_width=True)
+        with st.expander("Promotion, Rejection & Rollback Audit Log"):
+            st.dataframe(pd.DataFrame(list(reversed(history_events))), use_container_width=True)
 
-    st.subheader("Statistical & Residual Drift Telemetry (KS / PSI)")
-    drift_report = evaluate_drift(history.reset_index(), predictions_dir=PROJECT_ROOT / "data" / "predictions")
+    st.header("Statistical & Residual Drift Telemetry (KS / PSI)")
+    drift_report = evaluate_drift(history.reset_index(), predictions_dir=PREDICTIONS_DIR)
     d1, d2, d3, d4 = st.columns(4)
     d1.metric("Drift Status", drift_report.status.replace("_", " ").title())
     d2.metric(
@@ -777,7 +1104,7 @@ with tab_lifecycle:
     elif drift_report.warnings:
         st.warning("Drift notices: " + "; ".join(drift_report.warnings))
 
-    st.subheader("Latest Local MLflow Experiment Runs")
+    st.header("Latest Local MLflow Experiment Runs")
     if not DEFAULT_MLRUNS_DIR.exists():
         st.info("No local `mlruns/` found yet. Runs appear automatically after `lifecycle retrain` or drift retraining.")
     else:
@@ -799,7 +1126,28 @@ with tab_lifecycle:
                     }
                     for r in ml_runs
                 ]
-                st.dataframe(pd.DataFrame(ml_rows), use_container_width=True)
+                ml_df = pd.DataFrame(ml_rows)
+                if ml_df["cv_mae"].notna().any():
+                    fig_ml = go.Figure()
+                    fig_ml.add_trace(
+                        go.Bar(
+                            x=ml_df["run_name"],
+                            y=ml_df["cv_mae"],
+                            name="Walk-Forward CV MAE",
+                            marker_color=PALETTE["forecast"],
+                        )
+                    )
+                    fig_ml.add_trace(
+                        go.Bar(
+                            x=ml_df["run_name"],
+                            y=ml_df["test_mae"],
+                            name="24h Holdout MAE",
+                            marker_color=PALETTE["optimized"],
+                        )
+                    )
+                    fig_ml.update_layout(barmode="group")
+                    st.plotly_chart(_style_plotly(fig_ml, "MAE (% pts)", height=270), use_container_width=True)
+                st.dataframe(ml_df, use_container_width=True)
         except Exception as exc:
             st.warning(f"Could not read local MLflow runs: {exc}")
 
@@ -810,12 +1158,24 @@ with tab_lifecycle:
 with tab_governance:
     raw_for_contract = history.reset_index()
     contract_result = validate_contract(raw_for_contract)
+    g1, g2, g3, g4 = st.columns(4)
+    g1.metric("Contract Status", "PASSED" if contract_result.passed else "FAILED")
+    g2.metric("Hourly Observations", len(raw_for_contract))
+    g3.metric(
+        "Known Exog Features",
+        sum(1 for c in CONTRACT.values() if c.availability.value == "known"),
+    )
+    g4.metric(
+        "Leakage-Guarded Columns",
+        sum(1 for c in CONTRACT.values() if c.availability.value == "unknown"),
+    )
+
     if contract_result.passed:
         st.success("Data Contract Validation: PASSED (0 errors)")
     else:
         st.error(contract_result.report())
 
-    st.subheader("Active Data & Pricing Provenance")
+    st.header("Active Data & Pricing Provenance")
     prov_rows = [
         {"component": "CPU Utilization", "source": summary["cpu_source"], "simulated": summary["is_simulated"]},
         {"component": "Spot Pricing", "source": summary["spot_source"], "simulated": summary["is_simulated"]},
@@ -834,7 +1194,7 @@ with tab_governance:
         }
         for spec_item in CONTRACT.values()
     ]
-    st.subheader("Column Schema & Leakage Classification")
+    st.header("Column Schema & Leakage Classification")
     st.dataframe(pd.DataFrame(contract_rows), use_container_width=True)
 
 
