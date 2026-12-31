@@ -14,7 +14,10 @@ pmdarima==2.0.4
 scikit-learn==1.5.1
 xgboost==3.2.0
 
-# --- Dashboard ---
+# --- Dashboard & Web API ---
+fastapi==0.170.6
+uvicorn==0.58.0
+httpx==0.29.0
 streamlit==1.37.0
 plotly==5.23.0
 pyarrow==25.0.0        # pin compatible with numpy==1.26.4 (>=26 requires numpy>=2.0)

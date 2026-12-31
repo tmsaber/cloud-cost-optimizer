@@ -25,6 +25,8 @@ cloud-cost-optimizer/
 │   ├── 03_sarimax_5fold_fixed.ipynb # 5-fold expanding walk-forward CV + test
 │   └── 05_xgboost_vs_sarimax.ipynb  # Direct multi-horizon XGBoost challenger
 ├── src/
+│   ├── api/
+│   │   └── app.py                   # FastAPI REST API + built React SPA server
 │   ├── ingest_aws_data.py           # AWS CloudWatch + EC2 Spot ingestion (--mock supported)
 │   ├── cost_optimizer.py            # 24h On-Demand vs Spot schedule, sizing & champion forecast
 │   ├── data/
@@ -47,13 +49,17 @@ cloud-cost-optimizer/
 │   └── pipeline/
 │       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> drift/retrain -> forecast
 │       └── nab_validation.py        # Walk-forward & anomaly validation on real NAB AWS traces
+├── frontend/                        # React + TypeScript + Tailwind + Recharts web UI
+├── app/
+│   └── streamlit_app.py             # Legacy Streamlit fallback UI
 ├── model_registry/                  # Local versioned artifacts (v0001 seeded from production SARIMAX)
 ├── scripts/
 │   └── run_daily.ps1                # Local Windows Task Scheduler daily runner (--mock default)
-├── Dockerfile                       # Non-root Python 3.11 container image (simulation default)
+├── Dockerfile                       # Multi-stage Node 22 + Python 3.11 container image
 ├── .dockerignore
-├── docker-compose.yml               # Local pipeline + dashboard services sharing mounted volumes
+├── docker-compose.yml               # Local pipeline + FastAPI/React web app services
 ├── tests/
+│   ├── test_api.py                  # FastAPI endpoints & SPA serving tests
 │   ├── test_contract.py
 │   ├── test_ingest.py               # Pure helpers + moto-mocked AWS tests
 │   ├── test_pricing.py              # Catalog, override & mocked AWS Price List API tests
@@ -218,13 +224,25 @@ schtasks /Create /TN "CloudCostOptimizerDaily" /TR "powershell.exe -ExecutionPol
 
 - **GitHub Actions scheduling (`.github/workflows/daily_forecast.yml`):** Runs daily on cron (`0 6 * * *`) or manual `workflow_dispatch` strictly with deterministic `--mock` data (no live AWS credentials or paid infrastructure) and uploads forecast, schedule, and lifecycle reports as workflow artifacts.
 - **Spot Price & Spike Forecasting (`src/models/spot_forecaster.py`):** Evaluates a direct multi-horizon XGBoost quantile (`p50`/`p95`) Spot forecaster via walk-forward CV per selected `(instance_type, availability_zone)` and enforces per-hour economic cutoffs in `cost_optimizer.py` (automatically falling back to the trailing 168h quantile estimator if CV does not beat the baseline).
-- **Docker Packaging (`Dockerfile`, `docker-compose.yml`):** Runs the deterministic simulation pipeline and Streamlit dashboard reproducibly in containers without needing a local Python setup or AWS account:
+- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges:
+
+```bash
+# Run integrated FastAPI backend + built React UI on http://127.0.0.1:8000
+cd frontend && npm install && npm run build && cd ..
+uvicorn src.api.app:app --port 8000
+
+# Or run frontend hot-reload dev server (http://localhost:5173) against FastAPI (:8000)
+uvicorn src.api.app:app --reload --port 8000
+cd frontend && npm run dev
+```
+
+- **Docker Packaging (`Dockerfile`, `docker-compose.yml`):** Runs the deterministic simulation pipeline and FastAPI + React web app reproducibly in containers without needing a local setup or AWS account:
 
 ```bash
 # Run deterministic mock ingestion, contract check, and daily pipeline in Docker
 docker compose run --rm pipeline
 
-# Start the containerized dashboard service (http://localhost:8501)
+# Start the containerized FastAPI + React web app (http://localhost:8000)
 docker compose up -d dashboard
 ```
 
@@ -234,6 +252,6 @@ docker compose up -d dashboard
 - [x] Step 2 — EDA, stationarity testing, leakage-free SARIMAX (`02`, `03`)
 - [x] Step 3 — Risk-aware cost optimization & Spot placement engine (`src/cost_optimizer.py`, `src/pricing/aws_pricing.py`)
 - [x] Step 4 — Champion/Challenger backtesting (`05`) + real-trace NAB validation (`nab_validation.py`)
-- [x] Step 5 — Multi-tab Streamlit operational dashboard with provenance, risk & MLOps Lifecycle views (`app/streamlit_app.py`)
-- [x] Level 4 (Local / Simulated Production MLOps) — data contract & freshness guard (`src/data/contract.py`), explicit provenance tags (`src/data/provenance.py`), prediction store (`data/predictions/`), actuals backfill, KS/PSI statistical & residual MAE/bias drift detection (`src/mlops/drift.py`), local MLflow tracking (`src/mlops/tracking.py`), immutable versioned registry & rollback (`src/mlops/registry.py`), strict chronological Champion/Challenger promotion gates with frozen champion filtering & warm-start SARIMAX CV (`src/mlops/lifecycle.py`), walk-forward validated quantile Spot price & spike forecasting (`src/models/spot_forecaster.py`), PowerShell & GitHub Actions mock scheduling (`scripts/run_daily.ps1`, `.github/workflows/daily_forecast.yml`), Docker packaging (`Dockerfile`, `docker-compose.yml`), independent Git repo, and verified push/PR GitHub Actions CI (`.github/workflows/ci.yml`).
-- **Simulation scope / next step:** All AWS metrics and EC2 Spot prices run in deterministic simulation + Moto/static-catalog mode (no paid AWS account required); once approved, the dashboard UX can be expanded/polished for Spot forecasts and operator controls.
+- [x] Step 5 — Multi-tab FinOps & MLOps Web Interface (`src/api/app.py` + `frontend/`, with legacy Streamlit fallback in `app/streamlit_app.py`)
+- [x] Level 4 (Local / Simulated Production MLOps) — data contract & freshness guard (`src/data/contract.py`), explicit provenance tags (`src/data/provenance.py`), prediction store (`data/predictions/`), actuals backfill, KS/PSI statistical & residual MAE/bias drift detection (`src/mlops/drift.py`), local MLflow tracking (`src/mlops/tracking.py`), immutable versioned registry & rollback (`src/mlops/registry.py`), strict chronological Champion/Challenger promotion gates with frozen champion filtering & warm-start SARIMAX CV (`src/mlops/lifecycle.py`), walk-forward validated quantile Spot price & spike forecasting (`src/models/spot_forecaster.py`), PowerShell & GitHub Actions mock scheduling (`scripts/run_daily.ps1`, `.github/workflows/daily_forecast.yml`), multi-stage Docker packaging (`Dockerfile`, `docker-compose.yml`), independent Git repo, and verified push/PR GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Simulation scope:** All AWS metrics and EC2 Spot prices run in deterministic simulation + Moto/static-catalog mode (no paid AWS account required).

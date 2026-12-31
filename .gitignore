@@ -18,5 +18,8 @@ mlflow.db
 logs/
 model_registry/versions/*
 !model_registry/versions/v0001_sarimax.pkl
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
 *.egg-info/
 .DS_Store

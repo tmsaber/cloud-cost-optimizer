@@ -16,21 +16,20 @@ services:
 
   dashboard:
     build: .
-    container_name: cloud-cost-optimizer-dashboard
+    container_name: cloud-cost-optimizer-web
     command: >
-      streamlit run app/streamlit_app.py
-      --server.port=8501
-      --server.address=0.0.0.0
-      --server.headless=true
+      uvicorn src.api.app:app
+      --host 0.0.0.0
+      --port 8000
     ports:
-      - "8501:8501"
+      - "8000:8000"
     volumes:
       - ./data:/app/data
       - ./model_registry:/app/model_registry
       - ./mlruns:/app/mlruns
       - ./logs:/app/logs
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
       interval: 30s
       timeout: 5s
       retries: 3

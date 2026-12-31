@@ -29,6 +29,197 @@
         "converged": true,
         "seeded_from": "C:\\Users\\PMS\\Desktop\\project\\cloud-cost-optimizer\\models\\production\\sarimax_cpu_model.pkl"
       }
+    },
+    "v0002": {
+      "version_id": "v0002",
+      "model_type": "sarimax",
+      "artifact_rel_path": "versions/v0002_sarimax.pkl",
+      "artifact_sha256": "610c7e45badf7d1f21338d31851b7772526f54c09686ef5114700ad2ce6f0365",
+      "status": "rejected",
+      "created_at": "2026-12-31T09:40:01.043124+00:00",
+      "metrics": {
+        "cv_mae": 3.057,
+        "cv_rmse": 3.5962,
+        "test_mae": 2.7092,
+        "test_rmse": 3.4881,
+        "naive_cv_mae": 9.2472,
+        "naive_test_mae": 3.9125
+      },
+      "mlflow_run_id": "4ec61010466b4670ac7f681fdbfb2a22",
+      "metadata": {
+        "order": [
+          1,
+          1,
+          1
+        ],
+        "seasonal_order": [
+          1,
+          1,
+          1,
+          24
+        ],
+        "exog_columns": [
+          "is_weekend"
+        ],
+        "n_folds": 3,
+        "warm_started": true,
+        "data_end_timestamp": "2026-12-30 22:00:00+00:00",
+        "trigger_reason": "web_ui_retrain",
+        "champion_cv_mae_at_eval": 3.0591,
+        "champion_test_mae_at_eval": 2.689,
+        "improvement_pct": 0.07,
+        "rejection_reasons": [
+          "SARIMAX optimization failed to converge.",
+          "CV MAE improvement (+0.07%) below required 3.0% threshold.",
+          "Holdout 24h test MAE regressed (2.709 > allowed 2.689)."
+        ]
+      }
+    },
+    "v0003": {
+      "version_id": "v0003",
+      "model_type": "xgboost",
+      "artifact_rel_path": "versions/v0003_xgboost.json",
+      "artifact_sha256": "3dfd58dd420816f359f9d7906cd02bbc48ef899ba39ea31241decc340d75f673",
+      "status": "rejected",
+      "created_at": "2026-12-31T09:40:01.436229+00:00",
+      "metrics": {
+        "cv_mae": 3.0125,
+        "cv_rmse": 3.592,
+        "test_mae": 3.0133,
+        "test_rmse": 3.7475,
+        "naive_cv_mae": 9.2472,
+        "naive_test_mae": 3.9125
+      },
+      "mlflow_run_id": "f668f50275bd4427b26adb0ca2040e46",
+      "metadata": {
+        "horizon": 24,
+        "feature_columns": [
+          "origin_lag_1",
+          "origin_lag_2",
+          "origin_lag_3",
+          "origin_lag_6",
+          "origin_lag_12",
+          "origin_lag_24",
+          "origin_lag_48",
+          "origin_lag_72",
+          "origin_lag_168",
+          "origin_rolling_mean_3",
+          "origin_rolling_mean_6",
+          "origin_rolling_mean_12",
+          "origin_rolling_mean_24",
+          "origin_rolling_std_24",
+          "horizon_step",
+          "hour_of_day",
+          "day_of_week",
+          "is_weekend",
+          "month"
+        ],
+        "n_folds": 3,
+        "data_end_timestamp": "2026-12-30 22:00:00+00:00",
+        "trigger_reason": "web_ui_retrain",
+        "champion_cv_mae_at_eval": 3.0591,
+        "champion_test_mae_at_eval": 2.689,
+        "improvement_pct": 1.52,
+        "rejection_reasons": [
+          "CV MAE improvement (+1.52%) below required 3.0% threshold.",
+          "Holdout 24h test MAE regressed (3.013 > allowed 2.689)."
+        ]
+      }
+    },
+    "v0004": {
+      "version_id": "v0004",
+      "model_type": "sarimax",
+      "artifact_rel_path": "versions/v0004_sarimax.pkl",
+      "artifact_sha256": "1257ccddd391451d230d3c62945af1bb78931d901bcfaf2186e70bf7312ef447",
+      "status": "rejected",
+      "created_at": "2026-12-31T09:45:05.702443+00:00",
+      "metrics": {
+        "cv_mae": 3.1749,
+        "cv_rmse": 3.6639,
+        "test_mae": 2.7179,
+        "test_rmse": 3.4539,
+        "naive_cv_mae": 9.3919,
+        "naive_test_mae": 4.0996
+      },
+      "mlflow_run_id": "aa819f8cf2534c63885ca5ef66f88172",
+      "metadata": {
+        "order": [
+          1,
+          1,
+          1
+        ],
+        "seasonal_order": [
+          1,
+          1,
+          1,
+          24
+        ],
+        "exog_columns": [
+          "is_weekend"
+        ],
+        "n_folds": 3,
+        "warm_started": true,
+        "data_end_timestamp": "2026-12-31 09:00:00+00:00",
+        "trigger_reason": "web_ui_retrain",
+        "champion_cv_mae_at_eval": 3.1692,
+        "champion_test_mae_at_eval": 2.7342,
+        "improvement_pct": -0.18,
+        "rejection_reasons": [
+          "SARIMAX optimization failed to converge.",
+          "CV MAE improvement (-0.18%) below required 3.0% threshold."
+        ]
+      }
+    },
+    "v0005": {
+      "version_id": "v0005",
+      "model_type": "xgboost",
+      "artifact_rel_path": "versions/v0005_xgboost.json",
+      "artifact_sha256": "40a6acd076a09c5dfd500bc8631208c43f701bdf9e2956bfc8ea49f6a7fb7cec",
+      "status": "rejected",
+      "created_at": "2026-12-31T09:45:06.170382+00:00",
+      "metrics": {
+        "cv_mae": 3.201,
+        "cv_rmse": 3.7624,
+        "test_mae": 3.2096,
+        "test_rmse": 3.8406,
+        "naive_cv_mae": 9.3919,
+        "naive_test_mae": 4.0996
+      },
+      "mlflow_run_id": "d5cb08fe9bd04834a663a2275a863cc8",
+      "metadata": {
+        "horizon": 24,
+        "feature_columns": [
+          "origin_lag_1",
+          "origin_lag_2",
+          "origin_lag_3",
+          "origin_lag_6",
+          "origin_lag_12",
+          "origin_lag_24",
+          "origin_lag_48",
+          "origin_lag_72",
+          "origin_lag_168",
+          "origin_rolling_mean_3",
+          "origin_rolling_mean_6",
+          "origin_rolling_mean_12",
+          "origin_rolling_mean_24",
+          "origin_rolling_std_24",
+          "horizon_step",
+          "hour_of_day",
+          "day_of_week",
+          "is_weekend",
+          "month"
+        ],
+        "n_folds": 3,
+        "data_end_timestamp": "2026-12-31 09:00:00+00:00",
+        "trigger_reason": "web_ui_retrain",
+        "champion_cv_mae_at_eval": 3.1692,
+        "champion_test_mae_at_eval": 2.7342,
+        "improvement_pct": -1.0,
+        "rejection_reasons": [
+          "CV MAE improvement (-1.00%) below required 3.0% threshold.",
+          "Holdout 24h test MAE regressed (3.210 > allowed 2.734)."
+        ]
+      }
     }
   },
   "history": [
@@ -38,6 +229,62 @@
       "version_id": "v0001",
       "previous_champion": null,
       "reason": "Seeded initial SARIMAX champion from production model."
+    },
+    {
+      "timestamp": "2026-12-31T09:40:01.043124+00:00",
+      "action": "register",
+      "version_id": "v0002",
+      "previous_champion": "v0001",
+      "reason": "Registered sarimax version with status=candidate."
+    },
+    {
+      "timestamp": "2026-12-31T09:40:01.080656+00:00",
+      "action": "mark_rejected",
+      "version_id": "v0002",
+      "previous_champion": "v0001",
+      "reason": "SARIMAX optimization failed to converge.; CV MAE improvement (+0.07%) below required 3.0% threshold.; Holdout 24h test MAE regressed (2.709 > allowed 2.689)."
+    },
+    {
+      "timestamp": "2026-12-31T09:40:01.436229+00:00",
+      "action": "register",
+      "version_id": "v0003",
+      "previous_champion": "v0001",
+      "reason": "Registered xgboost version with status=candidate."
+    },
+    {
+      "timestamp": "2026-12-31T09:40:01.479228+00:00",
+      "action": "mark_rejected",
+      "version_id": "v0003",
+      "previous_champion": "v0001",
+      "reason": "CV MAE improvement (+1.52%) below required 3.0% threshold.; Holdout 24h test MAE regressed (3.013 > allowed 2.689)."
+    },
+    {
+      "timestamp": "2026-12-31T09:45:05.702443+00:00",
+      "action": "register",
+      "version_id": "v0004",
+      "previous_champion": "v0001",
+      "reason": "Registered sarimax version with status=candidate."
+    },
+    {
+      "timestamp": "2026-12-31T09:45:05.733448+00:00",
+      "action": "mark_rejected",
+      "version_id": "v0004",
+      "previous_champion": "v0001",
+      "reason": "SARIMAX optimization failed to converge.; CV MAE improvement (-0.18%) below required 3.0% threshold."
+    },
+    {
+      "timestamp": "2026-12-31T09:45:06.170382+00:00",
+      "action": "register",
+      "version_id": "v0005",
+      "previous_champion": "v0001",
+      "reason": "Registered xgboost version with status=candidate."
+    },
+    {
+      "timestamp": "2026-12-31T09:45:06.216382+00:00",
+      "action": "mark_rejected",
+      "version_id": "v0005",
+      "previous_champion": "v0001",
+      "reason": "CV MAE improvement (-1.00%) below required 3.0% threshold.; Holdout 24h test MAE regressed (3.210 > allowed 2.734)."
     }
   ]
 }
