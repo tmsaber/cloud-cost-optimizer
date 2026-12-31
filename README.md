@@ -51,7 +51,9 @@ cloud-cost-optimizer/
 │   └── pipeline/
 │       ├── daily_pipeline.py        # Automated ingest -> validate -> backfill -> drift/retrain -> forecast
 │       └── nab_validation.py        # Walk-forward & anomaly validation on real NAB AWS traces
-├── frontend/                        # React + TypeScript + Tailwind + Recharts web UI
+├── frontend/                        # React + TypeScript + Tailwind + Recharts + Three.js web UI
+│   └── public/models/
+│       └── cluster_modules.glb      # Blender-crafted PBR cloud compute & AZ module assets
 ├── app/
 │   └── streamlit_app.py             # Legacy Streamlit fallback UI
 ├── model_registry/                  # Local versioned artifacts (v0001 seeded from production SARIMAX)
@@ -231,9 +233,13 @@ schtasks /Create /TN "CloudCostOptimizerDaily" /TR "powershell.exe -ExecutionPol
 
 - **GitHub Actions scheduling (`.github/workflows/daily_forecast.yml`):** Runs daily on cron (`0 6 * * *`) or manual `workflow_dispatch` strictly with deterministic `--mock` data (no live AWS credentials or paid infrastructure) and uploads forecast, schedule, and lifecycle reports as workflow artifacts.
 - **Spot Price & Spike Forecasting (`src/models/spot_forecaster.py`):** Evaluates a direct multi-horizon XGBoost quantile (`p50`/`p95`) Spot forecaster via walk-forward CV per selected `(instance_type, availability_zone)` and enforces per-hour economic cutoffs in `cost_optimizer.py` (automatically falling back to the trailing 168h quantile estimator if CV does not beat the baseline).
-- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts web app with interactive FinOps simulator presets, **Real AWS NAB Trace Replay** (`ec2_5f5533`, `grok_asg`, `asg_misconfig`, `ec2_ac20cd` via `POST /api/optimize`), **Side-by-Side Strategy Trade-Off Comparison** (`POST /api/compare-strategies`), **3-Tier Savings Plan + Multi-AZ Spot Diversification** controls (`select_diversified_spot_targets`), **Out-of-Sample Rolling Backtest Simulator** (`POST /api/backtest`, 7d/14d/30d ledger), thread-safe forecast/backtest caching, dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges.
+- **Web Application (`src/api/app.py` + `frontend/`):** FastAPI REST API + React/TypeScript/Tailwind/Recharts/Three.js web app with interactive FinOps simulator presets, **Real AWS NAB Trace Replay** (`ec2_5f5533`, `grok_asg`, `asg_misconfig`, `ec2_ac20cd` via `POST /api/optimize`), **Side-by-Side Strategy Trade-Off Comparison** (`POST /api/compare-strategies`), **Interactive 3D Pareto Trade-Off Explorer** (`POST /api/optimize-surface`, click-to-apply guardrails), **Blender-Crafted 3D Infrastructure Twin + Live NAB Incident Replay** (`frontend/public/models/cluster_modules.glb`, 24h scrubber across Multi-AZ Savings Plan/On-Demand/Spot tiers), **Out-of-Sample Rolling Backtest Simulator** (`POST /api/backtest`, 7d/14d/30d ledger), thread-safe forecast/backtest caching, dark/light themes, real-time CPU & Spot quantile visualizations, CSV export, guarded MLOps retrain/rollback triggers, and simulation provenance badges.
 
 ![Rolling Historical FinOps Backtest Simulator](docs/images/rolling-backtest.png)
+
+![Interactive 3D Pareto Trade-Off Explorer](docs/images/tradeoff-3d.png)
+
+![Blender-Crafted 3D Infrastructure Twin & Live NAB Replay](docs/images/twin-3d.png)
 
 ```bash
 # Run integrated FastAPI backend + built React UI on http://127.0.0.1:8000

@@ -324,3 +324,28 @@ export interface GovernanceResponse {
     notes: string;
   }>;
 }
+
+export interface SurfacePoint {
+  max_spot_fraction: number;
+  spot_cap_pct: number;
+  target_utilization_pct: number;
+  optimized_cost: number;
+  total_savings: number;
+  savings_pct: number;
+  risk_adjusted_savings: number;
+  p95_spike_total_cost: number;
+  spot_exposure_pct: number;
+  avg_instances: number;
+  economic_cutoff_hours: number;
+  is_pareto: boolean;
+}
+
+export interface OptimizeSurfaceResponse {
+  workload: string;
+  selected_instance_type: string;
+  selected_availability_zone: string;
+  spot_fractions_pct: number[];
+  target_utils_pct: number[];
+  recommended_point: SurfacePoint;
+  points: SurfacePoint[];
+}

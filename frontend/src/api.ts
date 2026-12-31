@@ -5,6 +5,7 @@ import type {
   MlopsResponse,
   OptimizeRequest,
   OptimizeResponse,
+  OptimizeSurfaceResponse,
   OptionsResponse,
   TrackingResponse,
 } from "./types";
@@ -37,6 +38,12 @@ export const api = {
     }),
   compareStrategies: (payload: OptimizeRequest, signal?: AbortSignal) =>
     requestJson<CompareStrategiesResponse>("/api/compare-strategies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  optimizeSurface: (payload: OptimizeRequest, signal?: AbortSignal) =>
+    requestJson<OptimizeSurfaceResponse>("/api/optimize-surface", {
       method: "POST",
       body: JSON.stringify(payload),
       signal,
